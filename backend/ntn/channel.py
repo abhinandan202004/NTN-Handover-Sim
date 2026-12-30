@@ -4,6 +4,7 @@ from .config import Radio
 
 LIGHT_SPEED_KM_S = 299792.458
 BOLTZMANN_DB = -228.6  # dBW/K/Hz
+MAX_BITS_PER_HZ = 5.5547
 
 
 def path_loss_db(distance_km, frequency_ghz):
@@ -39,3 +40,14 @@ def shadowing_db(steps: int, links: int, step_s: float, radio: Radio, rng: np.ra
     for i in range(1, steps):
         noise[i] += keep * noise[i - 1]
     return radio.shadowing_db * noise
+
+
+def capacity_bits_per_ms(snr, radio: Radio):
+    """Shannon capacity of one satellite, capped at the top 5G NR 64QAM rate."""
+    bits_per_hz = np.minimum(np.log2(1 + 10 ** (snr / 10)), MAX_BITS_PER_HZ)
+    return radio.bandwidth_mhz * 1000 * bits_per_hz
+
+
+def packet_loss(snr, radio: Radio):
+    """Loss left after radio retransmissions: a tenth for every 10 dB above the minimum SNR."""
+    return radio.loss_at_min_snr_pct / 100 * 10 ** (-(snr - radio.min_snr_db) / 10)

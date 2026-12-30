@@ -27,6 +27,8 @@ export interface Radio {
   shadowing_db: number
   shadowing_time_s: number
   min_snr_db: number
+  bandwidth_mhz: number
+  loss_at_min_snr_pct: number
 }
 
 export type Strategy = 'a3' | 'elevation' | 'longest_visibility' | 'conditional'
@@ -42,6 +44,14 @@ export interface Handover {
   execute_ms: number
   recovery_ms: number
   ping_pong_window_s: number
+}
+
+export interface Traffic {
+  protocol: 'udp' | 'tcp'
+  rate_mbps: number
+  packet_bytes: number
+  buffer_packets: number
+  core_delay_ms: number
 }
 
 export interface NetworkEvent {
@@ -66,12 +76,26 @@ export interface Metrics {
   ping_pong_pct: number | null
   links_lost: number
   downtime_s: number
+  offered_mbps: number
+  throughput_mbps: number
+  packet_latency_ms: number | null
+  packet_loss_pct: number | null
+  packets_sent: number
+  packets_lost_radio: number
+  packets_lost_buffer: number
+  packets_retransmitted: number
 }
+
+export const PACKET_LOST_RADIO = 1
+export const PACKET_LOST_BUFFER = 2
+/** Outcome 0 means delivered. */
+export type Packet = [time: number, user: number, gateway: number, satellite: number, outcome: number]
 
 export interface Config {
   constellation: Constellation
   radio: Radio
   handover: Handover
+  traffic: Traffic
   seed: number
   gateways: Gateway[]
   users: User[]
@@ -97,6 +121,8 @@ export interface Result {
   snr: (number | null)[][]
   events: NetworkEvent[]
   metrics: { all: Metrics; users: Metrics[] }
+  /** An even sample in time order, for animation only. */
+  packets: Packet[]
 }
 
 /** An empty config makes the backend use its defaults. */
@@ -112,7 +138,7 @@ export async function simulate(config: Config | Record<string, never>): Promise<
     const { detail } = await response.json()
     throw new Error(
       detail
-        .map((d: { loc: (string | number)[]; msg: string }) => `${d.loc.slice(1).join(' ')}: ${d.msg}`)
+        .map((d: { loc: (string | number)[]; msg: string }) => [...d.loc.slice(1), d.msg.replace('Value error, ', '')].join(': '))
         .join('\n'),
     )
   }

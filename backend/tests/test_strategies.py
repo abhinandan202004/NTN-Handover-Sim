@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from ntn.config import Config, Handover
-from ntn.engine import LOOKAHEAD_S, remaining_s, simulate, summarise
+from ntn.engine import LOOKAHEAD_S, remaining_s, simulate, summarise_handovers
 from ntn.handover import run_handover
 
 STRATEGIES = ["a3", "elevation", "longest_visibility", "conditional"]
@@ -79,7 +79,7 @@ def test_ping_pong_is_a_quick_return():
     assert [e["ping_pong"] for e in events] == [False, False, True]
     _, events, _, _ = run("a3", back_and_forth, ping_pong_window_s=1)
     assert [e["ping_pong"] for e in events] == [False, False, False]
-    m = summarise(events, 0)
+    m = summarise_handovers(events, 0)
     assert (m["handovers"], m["success_pct"], m["ping_pong_pct"]) == (2, 100, 0)
 
 
@@ -89,7 +89,7 @@ def test_downtime_includes_time_before_and_after_connections():
 
 
 def test_metrics_without_handovers_are_empty_not_zero():
-    m = summarise([], 0)
+    m = summarise_handovers([], 0)
     assert m["success_pct"] is m["latency_ms"] is m["ping_pong_pct"] is None
 
 

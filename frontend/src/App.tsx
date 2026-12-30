@@ -17,6 +17,7 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const [selected, setSelected] = useState<number | null>(null)
   const [showCoverage, setShowCoverage] = useState(true)
+  const [showPackets, setShowPackets] = useState(true)
   const [time, setTime] = useState(0)
   const clock = useRef<Clock>({ time: 0, playing: true, speed: 30 }).current
 
@@ -77,6 +78,7 @@ export default function App() {
             clock={clock}
             selected={selected}
             showCoverage={showCoverage}
+            showPackets={showPackets}
             onTick={setTime}
           />
           <OrbitControls enablePan={false} minDistance={8} maxDistance={40} />
@@ -111,10 +113,15 @@ export default function App() {
           <input type="checkbox" checked={showCoverage} onChange={(e) => setShowCoverage(e.target.checked)} />
           Show coverage areas
         </label>
+        <label className="check">
+          <input type="checkbox" checked={showPackets} onChange={(e) => setShowPackets(e.target.checked)} />
+          Show packets
+        </label>
         <ul className="legend">
           <li className="serving">Serving link, weak to strong signal</li>
           <li className="usable">Other satellite in view</li>
           <li className="gateway">Gateway and feeder link</li>
+          <li className="packet">Packet, sampled and slowed down; red if lost</li>
           <li className="handover">Handover</li>
           <li className="link_lost">Failed handover or lost link</li>
         </ul>

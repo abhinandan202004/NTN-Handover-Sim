@@ -1,4 +1,4 @@
-import type { Config, Constellation, Gateway, Handover, Radio, Strategy, User } from '../api'
+import type { Config, Constellation, Gateway, Handover, Radio, Strategy, Traffic, User } from '../api'
 
 interface Props {
   config: Config
@@ -56,6 +56,14 @@ const RADIO: FieldSpec<Radio>[] = [
   ['shadowing_db', 'Shadowing (dB)', 0, 15],
   ['shadowing_time_s', 'Shadowing time (s)', 0.1, 600],
   ['min_snr_db', 'Minimum SNR (dB)', -20, 30],
+  ['loss_at_min_snr_pct', 'Loss at min. SNR (%)', 0, 100],
+  ['bandwidth_mhz', 'Bandwidth (MHz)', 0.1, 400],
+]
+const TRAFFIC: FieldSpec<Traffic>[] = [
+  ['rate_mbps', 'Rate per user (Mbps)', 0.01, 100],
+  ['packet_bytes', 'Packet size (bytes)', 100, 9000],
+  ['buffer_packets', 'Buffer (packets)', 1, 10000],
+  ['core_delay_ms', 'Core delay (ms)', 0, 500],
 ]
 const RUN: FieldSpec<Config>[] = [
   ['seed', 'Random seed', 0, 2 ** 31 - 1],
@@ -179,6 +187,27 @@ export default function ConfigPanel({ config, busy, error, onChange, onRun }: Pr
         </label>
         <p className="hint">{strategy.hint}</p>
         <Fields value={config.handover} specs={[...strategy.specs, ...HANDOVER]} onChange={setHandover} />
+      </fieldset>
+      <fieldset>
+        <legend>Traffic</legend>
+        <label>
+          Protocol
+          <select
+            value={config.traffic.protocol}
+            onChange={(e) =>
+              onChange({ ...config, traffic: { ...config.traffic, protocol: e.target.value as Traffic['protocol'] } })
+            }
+          >
+            <option value="udp">UDP</option>
+            <option value="tcp">TCP</option>
+          </select>
+        </label>
+        <p className="hint">
+          {config.traffic.protocol === 'udp'
+            ? 'Send at a constant rate and never resend.'
+            : 'Resend lost packets and slow down when the network is congested.'}
+        </p>
+        <Fields value={config.traffic} specs={TRAFFIC} onChange={(traffic) => onChange({ ...config, traffic })} />
       </fieldset>
       <fieldset>
         <legend>Radio link</legend>

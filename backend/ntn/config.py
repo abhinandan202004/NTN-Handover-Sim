@@ -51,6 +51,8 @@ class Radio(Model):
     shadowing_db: float = Field(1.8, ge=0, le=15)  # TR 38.811 line of sight: rural 1.8, urban 4
     shadowing_time_s: float = Field(20, ge=0.1, le=600)
     min_snr_db: float = Field(-6, ge=-20, le=30)
+    bandwidth_mhz: float = Field(1, ge=0.1, le=400)  # per satellite, shared by its users
+    loss_at_min_snr_pct: float = Field(10, ge=0, le=100)
 
 
 class Handover(Model):
@@ -64,6 +66,17 @@ class Handover(Model):
     execute_ms: float = Field(50, ge=0, le=5000)
     recovery_ms: float = Field(1000, ge=0, le=30000)
     ping_pong_window_s: float = Field(30, ge=0, le=600)
+
+
+class Traffic(Model):
+    protocol: Literal["udp", "tcp"] = "udp"
+    rate_mbps: float = Field(0.5, ge=0.01, le=100)  # offered to each user
+    packet_bytes: int = Field(1500, ge=100, le=9000)
+    buffer_packets: int = Field(50, ge=1, le=10000)  # per user, at the gateway
+    core_delay_ms: float = Field(10, ge=0, le=500)  # server to gateway, one way
+
+
+MAX_PACKETS = 2_000_000
 
 
 class Config(Model):
@@ -89,7 +102,19 @@ class Config(Model):
     )
     radio: Radio = Radio()
     handover: Handover = Handover()
+    traffic: Traffic = Traffic()
     seed: int = Field(1, ge=0, le=2**31 - 1)
     duration_s: int = Field(1200, ge=10, le=3600)
     sample_s: int = Field(2, ge=1, le=10)
     min_elevation_deg: float = Field(10, ge=0, le=80)
+
+    @model_validator(mode="after")
+    def check_packets(self):
+        bits = self.traffic.rate_mbps * 1e6 * self.duration_s * len(self.users)
+        packets = bits / (self.traffic.packet_bytes * 8)
+        if packets > MAX_PACKETS:
+            raise ValueError(
+                f"this run needs about {packets / 1e6:.1f} million packets, the limit is "
+                f"{MAX_PACKETS / 1e6:.0f} million; lower the traffic rate, duration or users"
+            )
+        return self

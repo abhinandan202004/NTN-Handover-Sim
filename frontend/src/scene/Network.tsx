@@ -9,6 +9,7 @@ import {
   type InstancedMesh,
   type LineSegments,
   Matrix4,
+  type Points,
   type Mesh,
   type MeshBasicMaterial,
   Quaternion,
@@ -16,7 +17,7 @@ import {
   SRGBColorSpace,
   Vector3,
 } from 'three'
-import type { Result } from '../api'
+import { PACKET_LOST_BUFFER, PACKET_LOST_RADIO, type Result } from '../api'
 import {
   type Clock,
   coverageAngle,
@@ -35,6 +36,7 @@ const COLORS = {
   weak: '#f0604d',
   gateway: '#b9a3f0',
   user: '#ffffff',
+  packet: '#ffe08a',
 }
 const idle = new Color(COLORS.idle)
 const usable = new Color(COLORS.usable)
@@ -42,9 +44,12 @@ const feeder = new Color(COLORS.gateway)
 const strong = new Color(COLORS.serving)
 const weak = new Color(COLORS.weak)
 const white = new Color(COLORS.user)
+const packetColor = new Color(COLORS.packet)
 /** SNR above the minimum at which a link is drawn as fully strong. */
 const STRONG_MARGIN_DB = 20
 const PULSE_SECONDS = 1.2 // real time, at any playback speed
+/** Real time a packet takes on screen. Its true trip, about 30 ms, would be invisible. */
+const PACKET_SECONDS = 1.2
 const UP = new Vector3(0, 1, 0)
 const ONE = new Vector3(1, 1, 1)
 
@@ -54,16 +59,18 @@ interface Props {
   /** Show links for this user only; null shows every user. */
   selected: number | null
   showCoverage: boolean
+  showPackets: boolean
   onTick: (time: number) => void
 }
 
-export default function Network({ result, clock, selected, showCoverage, onTick }: Props) {
-  const { config, satellites, users, gateways, candidates, gateway_links, serving, snr, events, times } = result
+export default function Network({ result, clock, selected, showCoverage, showPackets, onTick }: Props) {
+  const { config, satellites, users, gateways, candidates, gateway_links, serving, snr, events, packets, times } = result
   const count = config.constellation.satellites
   const satRef = useRef<InstancedMesh>(null!)
   const capRef = useRef<InstancedMesh>(null!)
   const linkRef = useRef<LineSegments>(null!)
   const orbitRef = useRef<Group>(null!)
+  const packetRef = useRef<Points>(null!)
   const userRefs = useRef<(Group | null)[]>([])
   const dotRefs = useRef<(Mesh | null)[]>([])
   const pulseRefs = useRef<(Mesh | null)[]>([])
@@ -81,10 +88,15 @@ export default function Network({ result, clock, selected, showCoverage, onTick 
   )
   const gatewayPoints = useMemo(() => gateways.map((g) => toScene(g)), [gateways])
   const buffers = useMemo(() => {
-    const vertices = (users[0].length + gateways.length) * count * 2
-    const make = () => new BufferAttribute(new Float32Array(vertices * 3), 3).setUsage(DynamicDrawUsage)
-    return { position: make(), color: make() }
-  }, [users, gateways, count])
+    const links = (users[0].length + gateways.length) * count * 2
+    const make = (size: number) => new BufferAttribute(new Float32Array(size * 3), 3).setUsage(DynamicDrawUsage)
+    return {
+      position: make(links),
+      color: make(links),
+      packetPosition: make(packets.length),
+      packetColor: make(packets.length),
+    }
+  }, [users, gateways, count, packets])
   const scratch = useMemo(
     () => ({
       sats: Array.from({ length: count }, () => new Vector3()),
@@ -102,6 +114,7 @@ export default function Network({ result, clock, selected, showCoverage, onTick 
     satRef.current.frustumCulled = false
     capRef.current.frustumCulled = false
     linkRef.current.frustumCulled = false
+    packetRef.current.frustumCulled = false
   }, [])
 
   useFrame((_, delta) => {
@@ -177,6 +190,37 @@ export default function Network({ result, clock, selected, showCoverage, onTick 
     buffers.position.needsUpdate = true
     buffers.color.needsUpdate = true
 
+    if (showPackets) {
+      const trip = PACKET_SECONDS * clock.speed
+      // Packets are in time order, so find the first one still on its way.
+      let low = 0
+      let high = packets.length
+      while (low < high) {
+        const middle = (low + high) >> 1
+        if (packets[middle][0] <= clock.time - trip) low = middle + 1
+        else high = middle
+      }
+      let drawn = 0
+      for (let i = low; i < packets.length && packets[i][0] <= clock.time; i++) {
+        const [sent, u, gateway, satellite, outcome] = packets[i]
+        if (!shown(u)) continue
+        const progress = (clock.time - sent) / trip
+        const downlink = progress > 0.5
+        if (outcome === PACKET_LOST_BUFFER && downlink) continue
+        if (outcome === PACKET_LOST_RADIO && progress > 0.8) continue
+        if (outcome === PACKET_LOST_BUFFER) dir.copy(gatewayPoints[gateway])
+        else if (downlink) dir.lerpVectors(sats[satellite], userRefs.current[u]!.position, 2 * progress - 1)
+        else dir.lerpVectors(gatewayPoints[gateway], sats[satellite], 2 * progress)
+        const lost = outcome === PACKET_LOST_BUFFER || (outcome === PACKET_LOST_RADIO && downlink)
+        const { r, g, b } = lost ? weak : packetColor
+        buffers.packetPosition.setXYZ(drawn, dir.x, dir.y, dir.z)
+        buffers.packetColor.setXYZ(drawn++, r, g, b)
+      }
+      packetRef.current.geometry.setDrawRange(0, drawn)
+      buffers.packetPosition.needsUpdate = true
+      buffers.packetColor.needsUpdate = true
+    }
+
     orbitRef.current.rotation.y = -EARTH_ROTATION * clock.time
   })
 
@@ -215,6 +259,14 @@ export default function Network({ result, clock, selected, showCoverage, onTick 
         </bufferGeometry>
         <lineBasicMaterial vertexColors transparent opacity={0.9} />
       </lineSegments>
+
+      <points ref={packetRef} visible={showPackets}>
+        <bufferGeometry>
+          <primitive object={buffers.packetPosition} attach="attributes-position" />
+          <primitive object={buffers.packetColor} attach="attributes-color" />
+        </bufferGeometry>
+        <pointsMaterial vertexColors size={4} sizeAttenuation={false} />
+      </points>
 
       {config.gateways.map((g, i) => (
         <group key={i} position={gatewayPoints[i]}>

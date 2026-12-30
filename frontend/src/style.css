@@ -78,12 +78,14 @@ output { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .legend li::before { content: ''; display: inline-block; width: 0.6rem; height: 0.6rem; margin-right: 0.5rem; background: #8fa3b3; }
 .legend .serving::before { background: linear-gradient(90deg, var(--bad), var(--accent)); }
 .legend .usable::before { background: #4d7f9c; }
+.legend .packet::before { border-radius: 50%; background: #ffe08a; }
 .legend .handover::before, .legend .link_lost::before { border-radius: 50%; background: var(--accent); }
 .legend .link_lost::before { background: var(--bad); }
 .legend .gateway::before { background: var(--gateway); }
 
 .log, .metrics { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--line); }
 .metrics dl { margin: 0.4rem 0 0; }
+.metrics dl + dl { margin-top: 0.6rem; padding-top: 0.6rem; border-top: 1px solid var(--line); }
 .metrics dl div { display: flex; justify-content: space-between; padding: 0.15rem 0; }
 .metrics dt { color: var(--muted); }
 .metrics dd { margin: 0; font-variant-numeric: tabular-nums; }
