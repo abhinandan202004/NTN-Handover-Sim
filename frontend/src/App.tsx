@@ -1,18 +1,24 @@
 import { OrbitControls } from '@react-three/drei'
 import { Canvas } from '@react-three/fiber'
 import { useEffect, useRef, useState } from 'react'
-import { type Config, type Result, simulate } from './api'
-import ConfigPanel from './panels/ConfigPanel'
+import { type Config, type Result, simulate, type Strategy } from './api'
+import Analysis from './panels/Analysis'
+import ConfigPanel, { STRATEGIES } from './panels/ConfigPanel'
 import EventLog from './panels/EventLog'
 import MetricsPanel from './panels/MetricsPanel'
 import Timeline from './panels/Timeline'
 import Earth from './scene/Earth'
+import { addRun, type Run } from './runs'
 import type { Clock } from './scene/geometry'
 import Network from './scene/Network'
 
+const MAX_LISTED = 3
+
 export default function App() {
   const [config, setConfig] = useState<Config | null>(null)
-  const [result, setResult] = useState<Result | null>(null)
+  const [runs, setRuns] = useState<Run[]>([])
+  const [currentId, setCurrentId] = useState(0)
+  const [tab, setTab] = useState<'3d' | 'analysis'>('3d')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [selected, setSelected] = useState<number | null>(null)
@@ -21,16 +27,51 @@ export default function App() {
   const [time, setTime] = useState(0)
   const clock = useRef<Clock>({ time: 0, playing: true, speed: 30 }).current
 
-  const run = async (input: Config | Record<string, never>) => {
+  const nextId = useRef(1)
+  const result = runs.find((r) => r.id === currentId)?.result
+
+  const open = (id: number, next: Config) => {
+    Object.assign(clock, { time: 0, playing: true })
+    setTime(0)
+    setSelected(null)
+    setCurrentId(id)
+    setConfig(next)
+  }
+
+  const run = async (input: Partial<Config>) => {
     setBusy(true)
     setError(null)
     try {
       const next = await simulate(input)
-      Object.assign(clock, { time: 0, playing: true })
-      setTime(0)
-      setSelected(null)
-      setResult(next)
-      setConfig(next.config)
+      const id = nextId.current++
+      setRuns((old) => addRun(old, id, next))
+      // Keep the full TLE text, so other settings can pick other satellites from it.
+      open(id, { ...next.config, tle: input.tle ?? null })
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const runAll = async (input: Config) => {
+    setBusy(true)
+    setError(null)
+    try {
+      const done: { id: number; next: Result }[] = []
+      for (const strategy of Object.keys(STRATEGIES) as Strategy[]) {
+        const next = await simulate({ ...input, handover: { ...input.handover, strategy } })
+        done.push({ id: nextId.current++, next })
+      }
+      setRuns((old) =>
+        done.reduce(
+          (all, { id, next }) => addRun(all, id, next),
+          old.map((r) => ({ ...r, shown: false })),
+        ),
+      )
+      const own = done.find(({ next }) => next.config.handover.strategy === input.handover.strategy)!
+      open(own.id, { ...own.next.config, tle: input.tle })
+      setTab('analysis')
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -54,6 +95,11 @@ export default function App() {
     )
 
   const step = Math.min(Math.floor(time / result.config.sample_s), result.times.length - 1)
+  const names = result.satellite_names
+  const list = (sats: number[]) => {
+    const more = sats.length - MAX_LISTED
+    return sats.slice(0, MAX_LISTED).map((s) => names[s]).join(', ') + (more > 0 ? ` and ${more} more` : '')
+  }
   const events = selected === null ? result.events : result.events.filter((e) => e.user === selected)
   // Jump to the first sample after an event, so the view already shows its outcome.
   const seek = (to: number) => {
@@ -63,17 +109,38 @@ export default function App() {
   }
   return (
     <main className="app">
-      <ConfigPanel config={config} busy={busy} error={error} onChange={setConfig} onRun={() => run(config)} />
-      <section className="view" aria-label="3D view">
+      <ConfigPanel config={config} busy={busy} error={error} onChange={setConfig} onRun={(all) => (all ? runAll(config) : run(config))} />
+      <nav className="tabs">
+        <button aria-pressed={tab === '3d'} onClick={() => setTab('3d')}>
+          3D view
+        </button>
+        <button aria-pressed={tab === 'analysis'} onClick={() => setTab('analysis')}>
+          Analysis
+        </button>
+      </nav>
+      {tab === 'analysis' && (
+        <Analysis
+          runs={runs}
+          currentId={currentId}
+          onChange={(id, change) => setRuns(runs.map((r) => (r.id === id ? { ...r, ...change } : r)))}
+          onRemove={(id) => setRuns(runs.filter((r) => r.id !== id))}
+          onOpen={(id) => {
+            open(id, runs.find((r) => r.id === id)!.result.config)
+            setTab('3d')
+          }}
+        />
+      )}
+      {/* Kept mounted so the camera and playback position survive a look at the analysis. */}
+      <section className="view" aria-label="3D view" hidden={tab !== '3d'}>
         {/* Start above Europe, where the default scenario is. */}
-        <Canvas camera={{ position: [11, 12.5, -1], fov: 45 }}>
+        <Canvas camera={{ position: [11, 12.5, -1], fov: 45 }} frameloop={tab === '3d' ? 'always' : 'never'}>
           <color attach="background" args={['#070d14']} />
           <ambientLight intensity={2.2} />
           <directionalLight position={[10, 12, 6]} intensity={1.6} />
           <Earth />
           <Network
             // A new run can change every buffer size, so start the scene afresh.
-            key={JSON.stringify(result.config)}
+            key={currentId}
             result={result}
             clock={clock}
             selected={selected}
@@ -91,7 +158,12 @@ export default function App() {
           onChange={() => setTime(clock.time)}
         />
       </section>
-      <aside className="panel status">
+      <aside className="panel status" hidden={tab !== '3d'}>
+        {result.config.tle && (
+          <p className="hint note">
+            Real satellites from {result.config.start_utc!.replace('T', ' ')} UTC. {result.note}
+          </p>
+        )}
         <h2>Serving satellite</h2>
         <ul>
           {result.config.users.map((user, u) => {
@@ -101,8 +173,8 @@ export default function App() {
               <li key={u}>
                 <button aria-pressed={selected === u} onClick={() => setSelected(selected === u ? null : u)}>
                   <span>{user.name}</span>
-                  <span>{serving === null ? 'Disconnected' : `S${serving + 1}, ${result.snr[step][u]!.toFixed(1)} dB`}</span>
-                  <small>{others.length ? `Also in view: ${others.map((s) => `S${s + 1}`).join(', ')}` : 'No other satellite in view'}</small>
+                  <span>{serving === null ? 'Disconnected' : `${names[serving]}, ${result.snr[step][u]!.toFixed(1)} dB`}</span>
+                  <small>{others.length ? `Also in view: ${list(others)}` : 'No other satellite in view'}</small>
                 </button>
               </li>
             )

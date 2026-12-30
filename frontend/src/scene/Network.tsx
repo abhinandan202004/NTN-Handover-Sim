@@ -12,9 +12,6 @@ import {
   type Points,
   type Mesh,
   type MeshBasicMaterial,
-  Quaternion,
-  type Sprite,
-  SRGBColorSpace,
   Vector3,
 } from 'three'
 import { PACKET_LOST_BUFFER, PACKET_LOST_RADIO, type Result } from '../api'
@@ -24,10 +21,11 @@ import {
   EARTH_RADIUS_KM,
   EARTH_ROTATION,
   interpolate,
-  orbitPoints,
+  orbitRing,
   SCALE,
   toScene,
 } from './geometry'
+import Labels from './Labels'
 
 const COLORS = {
   idle: '#6f8291',
@@ -51,7 +49,6 @@ const PULSE_SECONDS = 1.2 // real time, at any playback speed
 /** Real time a packet takes on screen. Its true trip, about 30 ms, would be invisible. */
 const PACKET_SECONDS = 1.2
 const UP = new Vector3(0, 1, 0)
-const ONE = new Vector3(1, 1, 1)
 
 interface Props {
   result: Result
@@ -65,9 +62,9 @@ interface Props {
 
 export default function Network({ result, clock, selected, showCoverage, showPackets, onTick }: Props) {
   const { config, satellites, users, gateways, candidates, gateway_links, serving, snr, events, packets, times } = result
-  const count = config.constellation.satellites
+  const count = result.satellite_names.length
   const satRef = useRef<InstancedMesh>(null!)
-  const capRef = useRef<InstancedMesh>(null!)
+  const capRefs = useRef<(Mesh | null)[]>([])
   const linkRef = useRef<LineSegments>(null!)
   const orbitRef = useRef<Group>(null!)
   const packetRef = useRef<Points>(null!)
@@ -83,9 +80,15 @@ export default function Network({ result, clock, selected, showCoverage, showPac
   )
 
   const orbits = useMemo(
-    () => Array.from({ length: config.constellation.planes }, (_, p) => orbitPoints(config.constellation, p)),
-    [config],
+    () => {
+      // A regular constellation shares orbits within a plane; real satellites each have their own.
+      const perOrbit = config.tle ? 1 : count / config.constellation.planes
+      return Array.from({ length: count / perOrbit }, (_, i) => orbitRing(result, i * perOrbit))
+    },
+    [result, config, count],
   )
+  // Users first, so gateways are the ones that move out of the way.
+  const names = useMemo(() => [...config.users, ...config.gateways].map((n) => n.name), [config])
   const gatewayPoints = useMemo(() => gateways.map((g) => toScene(g)), [gateways])
   const buffers = useMemo(() => {
     const links = (users[0].length + gateways.length) * count * 2
@@ -97,6 +100,13 @@ export default function Network({ result, clock, selected, showCoverage, showPac
       packetColor: make(packets.length),
     }
   }, [users, gateways, count, packets])
+  const coverage = useMemo(
+    () =>
+      satellites[0].map((position) =>
+        coverageAngle(Math.hypot(...position) - EARTH_RADIUS_KM, config.min_elevation_deg),
+      ),
+    [satellites, config],
+  )
   const scratch = useMemo(
     () => ({
       sats: Array.from({ length: count }, () => new Vector3()),
@@ -104,7 +114,6 @@ export default function Network({ result, clock, selected, showCoverage, showPac
       dir: new Vector3(),
       color: new Color(),
       matrix: new Matrix4(),
-      turn: new Quaternion(),
     }),
     [count],
   )
@@ -112,7 +121,6 @@ export default function Network({ result, clock, selected, showCoverage, showPac
   // Three.js culls on bounds computed once, but everything here moves.
   useLayoutEffect(() => {
     satRef.current.frustumCulled = false
-    capRef.current.frustumCulled = false
     linkRef.current.frustumCulled = false
     packetRef.current.frustumCulled = false
   }, [])
@@ -133,7 +141,7 @@ export default function Network({ result, clock, selected, showCoverage, showPac
     const sample = clock.time / config.sample_s
     const step = Math.min(Math.floor(sample), times.length - 1)
     const at = Math.min(sample, times.length - 1)
-    const { sats, user, dir, color, matrix, turn } = scratch
+    const { sats, user, dir, color, matrix } = scratch
     const shown = (u: number) => selected === null || selected === u
     const inView = new Set(candidates[step].filter((_, u) => shown(u)).flat())
     const active = new Set(serving[step].filter((_, u) => shown(u)))
@@ -143,13 +151,13 @@ export default function Network({ result, clock, selected, showCoverage, showPac
       matrix.makeTranslation(position)
       satRef.current.setMatrixAt(s, matrix)
       satRef.current.setColorAt(s, active.has(s) ? strong : inView.has(s) ? usable : idle)
-      turn.setFromUnitVectors(UP, dir.copy(position).normalize())
       // Only satellites in use get a footprint, or the globe disappears under them.
-      capRef.current.setMatrixAt(s, matrix.compose(dir.set(0, 0, 0), turn, active.has(s) ? ONE : dir))
+      const cap = capRefs.current[s]!
+      cap.visible = showCoverage && active.has(s)
+      cap.quaternion.setFromUnitVectors(UP, dir.copy(position).normalize())
     })
     satRef.current.instanceMatrix.needsUpdate = true
     satRef.current.instanceColor!.needsUpdate = true
-    capRef.current.instanceMatrix.needsUpdate = true
 
     let vertex = 0
     const link = (from: Vector3, to: Vector3, color: Color) => {
@@ -180,7 +188,8 @@ export default function Network({ result, clock, selected, showCoverage, showPac
         if (s === serving[step][u]) {
           const strength = (snr[step][u]! - config.radio.min_snr_db) / STRONG_MARGIN_DB
           link(user, sats[s], color.lerpColors(weak, strong, Math.min(1, Math.max(0, strength))))
-        } else link(user, sats[s], usable)
+          // Real constellations have dozens in view, so show those links for one user at a time.
+        } else if (selected !== null || !config.tle) link(user, sats[s], usable)
       }
     })
     gateway_links[step].forEach((list, g) => {
@@ -228,7 +237,7 @@ export default function Network({ result, clock, selected, showCoverage, showPac
     <>
       <group ref={orbitRef}>
         {orbits.map((points, p) => (
-          <Line key={p} points={points} color="#54708a" lineWidth={1} transparent opacity={0.35} />
+          <Line key={p} points={points} color="#54708a" lineWidth={1} transparent opacity={config.tle ? 0.12 : 0.35} />
         ))}
       </group>
 
@@ -237,20 +246,12 @@ export default function Network({ result, clock, selected, showCoverage, showPac
         <meshBasicMaterial />
       </instancedMesh>
 
-      <instancedMesh ref={capRef} args={[undefined, undefined, count]} visible={showCoverage}>
-        <sphereGeometry
-          args={[
-            EARTH_RADIUS_KM * SCALE * 1.004,
-            48,
-            12,
-            0,
-            Math.PI * 2,
-            0,
-            coverageAngle(config.constellation.altitude_km, config.min_elevation_deg),
-          ]}
-        />
-        <meshBasicMaterial color={COLORS.serving} transparent opacity={0.1} depthWrite={false} />
-      </instancedMesh>
+      {coverage.map((angle, s) => (
+        <mesh key={s} ref={(mesh) => void (capRefs.current[s] = mesh)} visible={false}>
+          <sphereGeometry args={[EARTH_RADIUS_KM * SCALE * 1.004, 48, 12, 0, Math.PI * 2, 0, angle]} />
+          <meshBasicMaterial color={COLORS.serving} transparent opacity={0.1} depthWrite={false} />
+        </mesh>
+      ))}
 
       <lineSegments ref={linkRef}>
         <bufferGeometry>
@@ -268,16 +269,15 @@ export default function Network({ result, clock, selected, showCoverage, showPac
         <pointsMaterial vertexColors size={4} sizeAttenuation={false} />
       </points>
 
-      {config.gateways.map((g, i) => (
+      {config.gateways.map((_, i) => (
         <group key={i} position={gatewayPoints[i]}>
           <mesh>
             <boxGeometry args={[0.1, 0.1, 0.1]} />
             <meshBasicMaterial color={COLORS.gateway} />
           </mesh>
-          <Label text={g.name} />
         </group>
       ))}
-      {config.users.map((u, i) => (
+      {config.users.map((_, i) => (
         <group key={i} ref={(node) => void (userRefs.current[i] = node)}>
           <mesh ref={(mesh) => void (dotRefs.current[i] = mesh)}>
             <sphereGeometry args={[0.055, 16, 12]} />
@@ -287,53 +287,12 @@ export default function Network({ result, clock, selected, showCoverage, showPac
             <sphereGeometry args={[0.055, 24, 16]} />
             <meshBasicMaterial transparent depthWrite={false} />
           </mesh>
-          <Label text={u.name} />
         </group>
       ))}
+      <Labels
+        names={names}
+        pointOf={(i) => (i < users[0].length ? userRefs.current[i]!.position : gatewayPoints[i - users[0].length])}
+      />
     </>
-  )
-}
-
-const LABEL_FONT = '26px system-ui, sans-serif'
-const LABEL_HEIGHT = 44
-
-function drawLabel(text: string) {
-  const canvas = document.createElement('canvas')
-  const g = canvas.getContext('2d')!
-  g.font = LABEL_FONT
-  canvas.width = Math.ceil(g.measureText(text).width) + 32
-  canvas.height = LABEL_HEIGHT
-  g.font = LABEL_FONT // resizing a canvas resets its state
-  g.textBaseline = 'middle'
-  g.lineWidth = 6
-  g.lineJoin = 'round'
-  g.strokeStyle = '#070d14'
-  g.strokeText(text, 24, LABEL_HEIGHT / 2)
-  g.fillStyle = '#ffffff'
-  g.fillText(text, 24, LABEL_HEIGHT / 2)
-  return canvas
-}
-
-function Label({ text }: { text: string }) {
-  const sprite = useRef<Sprite>(null!)
-  const position = useRef(new Vector3()).current
-  const canvas = useMemo(() => drawLabel(text), [text])
-  const height = 0.023 // constant on screen, because size attenuation is off
-  useFrame(({ camera }) => {
-    sprite.current.getWorldPosition(position)
-    // Hide names on the far side: the camera must be above the node's horizon.
-    sprite.current.visible = position.dot(camera.position) > position.lengthSq()
-  })
-  return (
-    <sprite
-      ref={sprite}
-      center={[0, 0.5]}
-      scale={[(height * canvas.width) / canvas.height, height, 1]}
-      renderOrder={1}
-    >
-      <spriteMaterial sizeAttenuation={false} depthTest={false}>
-        <canvasTexture attach="map" args={[canvas]} colorSpace={SRGBColorSpace} />
-      </spriteMaterial>
-    </sprite>
   )
 }

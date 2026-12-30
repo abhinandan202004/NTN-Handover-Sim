@@ -5,7 +5,8 @@ interface Props {
   busy: boolean
   error: string | null
   onChange: (config: Config) => void
-  onRun: () => void
+  /** all: run once with every strategy. */
+  onRun: (all: boolean) => void
 }
 
 type FieldSpec<T> = [key: keyof T, label: string, min: number, max: number]
@@ -19,7 +20,7 @@ const CONSTELLATION: FieldSpec<Constellation>[] = [
 ]
 const HYSTERESIS: FieldSpec<Handover> = ['hysteresis_db', 'Hysteresis (dB)', 0, 20]
 /** Each strategy, with the settings only it uses. */
-const STRATEGIES: Record<Strategy, { label: string; hint: string; specs: FieldSpec<Handover>[] }> = {
+export const STRATEGIES: Record<Strategy, { label: string; hint: string; specs: FieldSpec<Handover>[] }> = {
   a3: {
     label: 'Signal strength (A3)',
     hint: 'Switch when another satellite is stronger by the hysteresis.',
@@ -136,11 +137,63 @@ function NodeList<T extends Gateway>(props: {
       <button
         type="button"
         disabled={nodes.length >= MAX_NODES}
-        onClick={() => onChange([...nodes, { ...nodes[nodes.length - 1], name: `New ${kind} ${nodes.length + 1}` }])}
+        onClick={() => {
+          const last = nodes[nodes.length - 1]
+          // A little to the side, so the new one is not hidden behind the last.
+          const lon = last.lon > 175 ? last.lon - 5 : last.lon + 5
+          onChange([...nodes, { ...last, lon, name: `New ${kind} ${nodes.length + 1}` }])
+        }}
       >
         Add {kind}
       </button>
     </fieldset>
+  )
+}
+
+/** Longer text makes the text box slow, so only its size is shown. */
+const MAX_EDITABLE = 20_000
+
+function TleInput(props: { config: Config; text: string; onChange: (config: Config) => void }) {
+  const { config, text, onChange } = props
+  // Another file can be from another date, so go back to its own newest data.
+  const setText = (tle: string) => onChange({ ...config, tle, start_utc: null })
+  return (
+    <div className="tle">
+      <p className="hint">Paste orbit data or choose a file. If it has over 50 satellites, the best ones for your users are used.</p>
+      <label>
+        TLE file
+        <input
+          type="file"
+          accept=".txt,.tle,text/plain"
+          onChange={async (e) => {
+            const file = e.target.files?.[0]
+            if (file) setText(await file.text())
+          }}
+        />
+      </label>
+      {text.length > MAX_EDITABLE ? (
+        <p>
+          {text.match(/^1 /gm)?.length.toLocaleString() ?? 0} satellites loaded.{' '}
+          <button type="button" onClick={() => setText('')}>
+            Clear
+          </button>
+        </p>
+      ) : (
+        <label>
+          TLE text
+          <textarea required rows={5} spellCheck={false} value={text} onChange={(e) => setText(e.target.value)} />
+        </label>
+      )}
+      <label>
+        Start time (UTC), or empty for the newest data
+        <input
+          type="datetime-local"
+          step={1}
+          value={config.start_utc ?? ''}
+          onChange={(e) => onChange({ ...config, start_utc: e.target.value || null })}
+        />
+      </label>
+    </div>
   )
 }
 
@@ -152,19 +205,37 @@ export default function ConfigPanel({ config, busy, error, onChange, onRun }: Pr
       className="panel config"
       onSubmit={(e) => {
         e.preventDefault()
-        onRun()
+        const { submitter } = e.nativeEvent as SubmitEvent
+        onRun((submitter as HTMLButtonElement | null)?.value === 'all')
       }}
       // A closed <details> hides its invalid field, so the browser could not point to it.
       onInvalidCapture={(e) => (e.target as HTMLElement).closest('details')?.setAttribute('open', '')}
     >
       <h1>NTN Handover Simulator</h1>
       <fieldset>
-        <legend>Constellation</legend>
-        <Fields
-          value={config.constellation}
-          specs={CONSTELLATION}
-          onChange={(constellation) => onChange({ ...config, constellation })}
-        />
+        <legend>Satellites</legend>
+        <label>
+          Source
+          <select
+            value={config.tle === null ? 'pattern' : 'tle'}
+            onChange={(e) => onChange({ ...config, tle: e.target.value === 'tle' ? '' : null, start_utc: null })}
+          >
+            <option value="pattern">Regular constellation</option>
+            <option value="tle">Real satellites (TLE)</option>
+          </select>
+        </label>
+        {config.tle === null ? (
+          <>
+            <p className="hint">Evenly spaced circular orbits.</p>
+            <Fields
+              value={config.constellation}
+              specs={CONSTELLATION}
+              onChange={(constellation) => onChange({ ...config, constellation })}
+            />
+          </>
+        ) : (
+          <TleInput config={config} text={config.tle} onChange={onChange} />
+        )}
       </fieldset>
       <fieldset>
         <legend>Run</legend>
@@ -231,6 +302,9 @@ export default function ConfigPanel({ config, busy, error, onChange, onRun }: Pr
         {error && <p role="alert">{error}</p>}
         <button className="primary" disabled={busy}>
           {busy ? 'Running…' : 'Run simulation'}
+        </button>
+        <button value="all" disabled={busy}>
+          Compare all strategies
         </button>
       </div>
     </form>

@@ -1,6 +1,9 @@
 """Positions are Earth-fixed (ECEF) kilometres on a spherical Earth."""
 
+from datetime import datetime
+
 import numpy as np
+from sgp4.api import Satrec, SatrecArray, jday
 
 from .config import Constellation, User
 
@@ -30,6 +33,26 @@ def satellite_positions(c: Constellation, t: np.ndarray) -> np.ndarray:
             np.sin(u) * np.sin(inc),
         ],
         axis=-1,
+    )
+
+
+def sidereal_angle(julian_date: np.ndarray) -> np.ndarray:
+    """Earth's rotation angle in radians (IAU 1982 Greenwich mean sidereal time)."""
+    c = (julian_date - 2451545.0) / 36525
+    seconds = 67310.54841 + (876600 * 3600 + 8640184.812866) * c + 0.093104 * c**2 - 6.2e-6 * c**3
+    return np.radians(seconds / 240) % (2 * np.pi)
+
+
+def tle_positions(satellites: list[Satrec], start: datetime, t: np.ndarray) -> np.ndarray:
+    """SGP4 positions, shape (time, satellite, 3); NaN where the orbit data is unusable."""
+    day, fraction = jday(*start.timetuple()[:6])
+    fractions = fraction + t / 86400
+    errors, inertial, _ = SatrecArray(satellites).sgp4(np.full(len(t), day), fractions)
+    inertial[errors != 0] = np.nan
+    x, y, z = np.moveaxis(inertial, -1, 0).swapaxes(1, 2)
+    angle = sidereal_angle(day + fractions)[:, None]
+    return np.stack(
+        [x * np.cos(angle) + y * np.sin(angle), y * np.cos(angle) - x * np.sin(angle), z], axis=-1
     )
 
 

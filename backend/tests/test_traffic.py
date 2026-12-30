@@ -15,7 +15,7 @@ def run(protocol, capacity_mbps, seconds=60, loss=0.0, down=(), rate_mbps=1.0, *
     for start, stop in down:
         rate[start:stop] = 0
     traffic = Traffic(protocol=protocol, rate_mbps=rate_mbps, core_delay_ms=10, **settings)
-    totals, _ = run_traffic(
+    totals, _, _ = run_traffic(
         rate, np.full(ticks, 10.0), np.full(ticks, loss), traffic, np.random.default_rng(0)
     )
     totals["mbps"] = totals["useful_bits"] / seconds / 1e6
@@ -106,3 +106,33 @@ def test_whole_run(protocol):
         assert 0 <= user < 5 and 0 <= gateway < 2 and 0 <= satellite < 48
         nearby = r["gateway_links"][step][gateway] + r["gateway_links"][min(step + 1, 150)][gateway]
         assert satellite in nearby
+
+
+@pytest.mark.parametrize("protocol", ["udp", "tcp"])
+@pytest.mark.parametrize("duration", [10, 299, 300])
+def test_series_add_up_to_the_totals(protocol, duration):
+    config = Config(duration_s=duration, traffic={"protocol": protocol, "rate_mbps": 1.5})
+    r = simulate(config)
+    series, width = r["series"], r["series"]["bin_s"]
+    end = r["times"][-1]
+    widths = [min(width, end - i * width) for i in range(len(series["all"]["throughput_mbps"]))]
+    assert sum(widths) == end and min(widths) > 0
+    for one, total in zip([series["all"], *series["users"]], [r["metrics"]["all"], *r["metrics"]["users"]]):
+        megabits = sum(v * w for v, w in zip(one["throughput_mbps"], widths))
+        assert megabits == pytest.approx(total["throughput_mbps"] * duration, rel=1e-3)
+        assert len(one["packet_latency_ms"]) == len(one["packet_loss_pct"]) == len(widths)
+    for i in range(len(widths)):
+        assert series["all"]["throughput_mbps"][i] == pytest.approx(
+            sum(u["throughput_mbps"][i] for u in series["users"]), abs=0.01
+        )
+
+
+def test_series_show_an_outage_as_missing_latency():
+    ticks = 601
+    rate = np.full(ticks, 5000.0)
+    rate[200:400] = 0
+    _, _, bins = run_traffic(
+        rate, np.full(ticks, 10.0), np.zeros(ticks), Traffic(), np.random.default_rng(0), bin_ms=5000
+    )
+    assert bins["delivered"][5:8].sum() == 0 and bins["lost"][5:8].sum() > 0
+    assert bins["delivered"][4] > 0 or bins["delivered"][3] > 0

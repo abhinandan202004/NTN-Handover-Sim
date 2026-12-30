@@ -1,10 +1,37 @@
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from sgp4.io import compute_checksum
 
 Lat = Annotated[float, Field(ge=-90, le=90)]
 Lon = Annotated[float, Field(ge=-180, le=180)]
 Name = Annotated[str, Field(min_length=1, max_length=40)]
+
+
+def parse_tle(text: str) -> list[tuple[str, str, str]]:
+    """Split TLE text into (name, line 1, line 2). Name lines are optional."""
+    entries, name, first = {}, None, None
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        kind = line[:2] if line[:2] in ("1 ", "2 ") and len(line) == 69 else None
+        if kind and (not line[68].isdigit() or compute_checksum(line) != int(line[68])):
+            raise ValueError(f"TLE line {number} is damaged: its checksum does not match")
+        if first is None and kind == "1 ":
+            first = line
+        elif first is None and kind is None and name is None:
+            name = line.removeprefix("0 ").strip()
+        elif first and kind == "2 " and line[2:7] == first[2:7]:
+            # A satellite listed twice keeps its last entry.
+            entries[line[2:7]] = (name or f"NORAD {line[2:7].strip()}", first, line)
+            name = first = None
+        else:
+            raise ValueError(f"TLE line {number} is not what was expected here: {line[:30]!r}")
+    if name or first or not entries:
+        raise ValueError("the TLE text is incomplete: each satellite needs a line 1 and a line 2")
+    return list(entries.values())
 
 
 class Model(BaseModel):
@@ -81,6 +108,9 @@ MAX_PACKETS = 2_000_000
 
 class Config(Model):
     constellation: Constellation = Constellation()
+    # Real satellites, used instead of the constellation when given.
+    tle: str | None = Field(None, max_length=5_000_000)
+    start_utc: datetime | None = None  # only for TLE; defaults to the newest orbit data
     gateways: list[Gateway] = Field(
         [
             Gateway(name="Gateway Madrid", lat=40.4, lon=-3.7),
@@ -107,6 +137,20 @@ class Config(Model):
     duration_s: int = Field(1200, ge=10, le=3600)
     sample_s: int = Field(2, ge=1, le=10)
     min_elevation_deg: float = Field(10, ge=0, le=80)
+
+    @field_validator("tle")
+    @classmethod
+    def check_tle(cls, text):
+        if text is not None:
+            parse_tle(text)
+        return text
+
+    @field_validator("start_utc")
+    @classmethod
+    def to_plain_utc(cls, value):
+        if value and value.tzinfo:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value and value.replace(microsecond=0)
 
     @model_validator(mode="after")
     def check_packets(self):

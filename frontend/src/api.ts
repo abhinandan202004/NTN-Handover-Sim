@@ -86,6 +86,13 @@ export interface Metrics {
   packets_retransmitted: number
 }
 
+/** One value per interval; null where no packet arrived or was lost. */
+export interface TrafficSeries {
+  throughput_mbps: number[]
+  packet_latency_ms: (number | null)[]
+  packet_loss_pct: (number | null)[]
+}
+
 export const PACKET_LOST_RADIO = 1
 export const PACKET_LOST_BUFFER = 2
 /** Outcome 0 means delivered. */
@@ -93,6 +100,10 @@ export type Packet = [time: number, user: number, gateway: number, satellite: nu
 
 export interface Config {
   constellation: Constellation
+  /** Real satellites as TLE text, used instead of the constellation. */
+  tle: string | null
+  /** UTC without a zone suffix; null means the time of the newest orbit data. */
+  start_utc: string | null
   radio: Radio
   handover: Handover
   traffic: Traffic
@@ -106,7 +117,11 @@ export interface Config {
 
 /** Positions are Earth-fixed kilometres, indexed [time][node]. */
 export interface Result {
+  /** For TLE runs this holds only the satellites that were used. */
   config: Config
+  satellite_names: string[]
+  /** What was left out of the TLE file, if anything. */
+  note: string
   times: number[]
   satellites: Vec3[][]
   users: Vec3[][]
@@ -121,12 +136,14 @@ export interface Result {
   snr: (number | null)[][]
   events: NetworkEvent[]
   metrics: { all: Metrics; users: Metrics[] }
+  /** Value i covers bin_s seconds from i * bin_s. */
+  series: { bin_s: number; all: TrafficSeries; users: TrafficSeries[] }
   /** An even sample in time order, for animation only. */
   packets: Packet[]
 }
 
-/** An empty config makes the backend use its defaults. */
-export async function simulate(config: Config | Record<string, never>): Promise<Result> {
+/** The backend fills in defaults for anything left out. */
+export async function simulate(config: Partial<Config>): Promise<Result> {
   const response = await fetch('/api/simulate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

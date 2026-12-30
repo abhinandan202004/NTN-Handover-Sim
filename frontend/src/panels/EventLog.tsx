@@ -1,9 +1,8 @@
 import type { NetworkEvent, Result } from '../api'
 import { clockText } from './Timeline'
 
-const sat = (s: number | null) => `S${s! + 1}`
-
-function describe(e: NetworkEvent) {
+export function describe(e: NetworkEvent, names: string[]) {
+  const sat = (s: number | null) => names[s!]
   switch (e.type) {
     case 'connected':
       return `Connected to ${sat(e.target)}`
@@ -35,7 +34,7 @@ export default function EventLog({ result, events, time, onSeek }: Props) {
             <button onClick={() => onSeek(e.time)}>
               <time>{clockText(e.time)}</time>
               <span>
-                <b>{result.config.users[e.user].name}</b> {describe(e)}
+                <b>{result.config.users[e.user].name}</b> {describe(e, result.satellite_names)}
                 {e.ping_pong && <em> ping-pong</em>}
               </span>
             </button>

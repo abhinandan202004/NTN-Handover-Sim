@@ -4,7 +4,7 @@ Times are milliseconds. Per-tick inputs are plain lists, which Python reads fast
 """
 
 from collections import deque
-from math import inf
+from math import ceil, inf
 
 import numpy as np
 
@@ -25,7 +25,7 @@ class Link:
     rate is bits per ms and is 0 while disconnected, so packets wait out a handover.
     """
 
-    def __init__(self, rate, delay_ms, loss, traffic: Traffic, rng, sample_ms=inf):
+    def __init__(self, rate, delay_ms, loss, traffic: Traffic, rng, sample_ms=inf, bin_ms=inf):
         self.rate, self.delay_ms, self.loss, self.rng = rate, delay_ms, loss, rng
         self.end = (len(rate) - 1) * TICK_MS
         self.packet_bits = traffic.packet_bytes * 8
@@ -37,6 +37,16 @@ class Link:
         self.samples = []  # (time at the gateway, outcome)
         self.sent = self.delivered = self.lost_radio = self.lost_buffer = 0
         self.latency_sum = 0.0
+        self.bin_ms = bin_ms
+        self.bins = {
+            key: [0] * max(1, ceil(self.end / bin_ms))
+            for key in ("useful", "delivered", "latency_ms", "lost")
+        }
+
+    def count(self, key, at, amount=1):
+        """Add to the time series, in the interval when it happened."""
+        bins = self.bins[key]
+        bins[min(int(at // self.bin_ms), len(bins) - 1)] += amount
 
     def _sample(self, at, outcome):
         if at >= self.next_sample:
@@ -54,6 +64,7 @@ class Link:
             return None
         if len(queue) >= self.buffer:
             self.lost_buffer += 1
+            self.count("lost", at)
             self._sample(at, LOST_BUFFER)
             return None
 
@@ -76,6 +87,7 @@ class Link:
 
         if self.rng.random() < self.loss[tick]:
             self.lost_radio += 1
+            self.count("lost", min(self.free_at, self.end))
             self._sample(at, LOST_RADIO)
             return None
         # The radio layer delivers in order even if the new satellite is closer.
@@ -85,6 +97,8 @@ class Link:
         self.last_arrival = arrival
         self.delivered += 1
         self.latency_sum += arrival - sent_at
+        self.count("delivered", arrival)
+        self.count("latency_ms", arrival, arrival - sent_at)
         self._sample(at, DELIVERED)
         return arrival
 
@@ -93,6 +107,7 @@ def run_udp(link: Link, interval: float, offset: float) -> int:
     """Constant rate, no feedback. Returns useful packets received."""
     for k in range(int(np.ceil((link.end - offset) / interval))):
         link.send(offset + k * interval)
+    link.bins["useful"] = link.bins["delivered"]
     return link.delivered
 
 
@@ -132,6 +147,7 @@ def run_tcp(link: Link, interval: float, offset: float) -> tuple[int, int]:
         # Links deliver in order, so the receiver can be updated at send time.
         if segment >= expected and segment not in received:
             useful += 1
+            link.count("useful", arrival)
             received.add(segment)
             while expected in received:
                 received.remove(expected)
@@ -202,10 +218,16 @@ def run_tcp(link: Link, interval: float, offset: float) -> tuple[int, int]:
 
 
 def run_traffic(
-    rate: np.ndarray, delay_ms: np.ndarray, loss: np.ndarray, traffic: Traffic, rng, sample_ms=inf
+    rate: np.ndarray,
+    delay_ms: np.ndarray,
+    loss: np.ndarray,
+    traffic: Traffic,
+    rng,
+    sample_ms=inf,
+    bin_ms=inf,
 ):
-    """Simulate one user from per-tick capacity, delay and loss. Returns (totals, samples)."""
-    link = Link(rate.tolist(), delay_ms.tolist(), loss.tolist(), traffic, rng, sample_ms)
+    """Simulate one user from per-tick capacity, delay and loss. Returns totals, samples, time series."""
+    link = Link(rate.tolist(), delay_ms.tolist(), loss.tolist(), traffic, rng, sample_ms, bin_ms)
     interval = link.packet_bits / (traffic.rate_mbps * 1000)
     offset = rng.random() * interval
     retransmitted = 0
@@ -223,4 +245,4 @@ def run_traffic(
         "retransmitted": retransmitted,
         "useful_bits": useful * link.packet_bits,
         "latency_sum_ms": link.latency_sum,
-    }, link.samples
+    }, link.samples, {key: np.array(values) for key, values in link.bins.items()}

@@ -1,5 +1,5 @@
 import { Vector3 } from 'three'
-import type { Constellation, Vec3 } from '../api'
+import type { Result, Vec3 } from '../api'
 
 export const EARTH_RADIUS_KM = 6371
 export const EARTH_ROTATION = 7.2921159e-5 // rad/s
@@ -31,17 +31,17 @@ export function coverageAngle(altitudeKm: number, minElevationDeg: number) {
   return Math.acos((EARTH_RADIUS_KM * Math.cos(e)) / (EARTH_RADIUS_KM + altitudeKm)) - e
 }
 
-/** Closed orbit of one plane at t = 0, before Earth rotation. */
-export function orbitPoints(c: Constellation, plane: number) {
-  const radius = EARTH_RADIUS_KM + c.altitude_km
-  const node = (2 * Math.PI * plane) / c.planes
-  const inc = (c.inclination_deg * Math.PI) / 180
+const NORTH = new Vector3(0, 1, 0)
+
+/** One satellite's orbit as a circle, not turning with the Earth, as it lies at t = 0. */
+export function orbitRing({ satellites, times }: Result, satellite: number) {
+  // Two points a minute apart give the plane; closer ones suffer from rounding.
+  const later = Math.min(times.findIndex((t) => t >= 60) >>> 0, times.length - 1)
+  const start = toScene(satellites[0][satellite])
+  const end = toScene(satellites[later][satellite]).applyAxisAngle(NORTH, EARTH_ROTATION * times[later])
+  const ahead = start.clone().cross(end).normalize().cross(start)
   return Array.from({ length: 129 }, (_, i) => {
-    const u = (2 * Math.PI * i) / 128
-    return toScene([
-      radius * (Math.cos(node) * Math.cos(u) - Math.sin(node) * Math.sin(u) * Math.cos(inc)),
-      radius * (Math.sin(node) * Math.cos(u) + Math.cos(node) * Math.sin(u) * Math.cos(inc)),
-      radius * Math.sin(u) * Math.sin(inc),
-    ])
+    const angle = (2 * Math.PI * i) / 128
+    return start.clone().multiplyScalar(Math.cos(angle)).addScaledVector(ahead, Math.sin(angle))
   })
 }

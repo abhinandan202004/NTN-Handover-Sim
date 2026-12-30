@@ -1,13 +1,30 @@
+from datetime import timedelta
+
 import numpy as np
+from sgp4.api import Satrec
+from sgp4.conveniences import sat_epoch_datetime
 
 from .channel import capacity_bits_per_ms, packet_loss, propagation_ms, shadowing_db, snr_db
-from .config import Config
+from .config import Config, parse_tle
 from .handover import TICK_MS, run_handover
-from .orbits import elevation_deg, ground_position, satellite_positions, user_positions
+from .orbits import (
+    elevation_deg,
+    ground_position,
+    satellite_positions,
+    tle_positions,
+    user_positions,
+)
 from .traffic import run_traffic
 
 LOOKAHEAD_S = np.arange(5, 3601, 5)  # longer than any pass at the allowed altitudes
 MAX_PACKET_SAMPLES = 6000
+MAX_SERIES_POINTS = 120
+MAX_SATELLITES = 50
+MAX_TLE_AGE = timedelta(days=30)  # SGP4 drifts too far beyond this
+
+
+class OrbitDataError(ValueError):
+    """The TLE text is valid but cannot be used for this run."""
 
 
 def _indices(mask: np.ndarray) -> list[list[list[int]]]:
@@ -34,6 +51,68 @@ def _feeder(config: Config, sats: np.ndarray):
         nearest[closer], index[closer] = distance[closer], i
         sees.append(visible)
     return nearest, index, sees
+
+
+def _best_covering(config: Config, satellites: list[Satrec]) -> list[int]:
+    """Indices of the satellites that together give the users the most even coverage."""
+    t = np.arange(0, config.duration_s + 1, 30)
+    sats = tle_positions(satellites, config.start_utc, t)
+    feeder_km, _, _ = _feeder(config, sats)
+    usable = np.stack(
+        [
+            (_view(user_positions(u, t), sats)[1] >= config.min_elevation_deg)
+            & np.isfinite(feeder_km)
+            for u in config.users
+        ]
+    )  # (user, time, sat)
+    in_view = np.flatnonzero(usable.any(axis=(0, 1)))
+    if not len(in_view):
+        return list(range(MAX_SATELLITES))
+    usable = usable[:, :, in_view]
+    covered = np.zeros(usable.shape[:2])
+    chosen = []
+    for _ in range(min(MAX_SATELLITES, len(in_view))):
+        # A first satellite in view is worth much more than a third.
+        gain = np.einsum("uts,ut->s", usable, 1 / (1 + covered) ** 2)
+        gain[chosen] = -1
+        best = int(gain.argmax())
+        chosen.append(best)
+        covered += usable[:, :, best]
+    return sorted(in_view[chosen].tolist())
+
+
+def _real_satellites(config: Config):
+    """Load the TLE text. Returns the config actually used, the satellites, names and a note."""
+    entries = parse_tle(config.tle)
+    satellites = [Satrec.twoline2rv(first, second) for _, first, second in entries]
+    epochs = [sat_epoch_datetime(s).replace(tzinfo=None) for s in satellites]
+    start = config.start_utc or max(epochs).replace(microsecond=0)
+    config = config.model_copy(update={"start_utc": start})
+
+    ends = tle_positions(satellites, start, np.array([0.0, config.duration_s]))
+    good = [
+        i
+        for i, epoch in enumerate(epochs)
+        if abs(start - epoch) <= MAX_TLE_AGE and np.isfinite(ends[:, i]).all()
+    ]
+    if not good:
+        raise OrbitDataError(
+            f"no satellite has usable orbit data within {MAX_TLE_AGE.days} days of {start} UTC"
+        )
+    note = []
+    if len(good) < len(entries):
+        note.append(
+            f"Skipped {len(entries) - len(good):,} with orbit data that is decayed or more than "
+            f"{MAX_TLE_AGE.days} days from the start time."
+        )
+    if len(good) > MAX_SATELLITES:
+        total = len(good)
+        good = [good[i] for i in _best_covering(config, [satellites[i] for i in good])]
+        note.append(f"Using the {len(good)} of {total:,} satellites that best cover your users.")
+
+    used = [entries[i] for i in good]
+    config = config.model_copy(update={"tle": "\n".join("\n".join(entry) for entry in used)})
+    return config, [satellites[i] for i in good], [name for name, _, _ in used], " ".join(note)
 
 
 def remaining_s(candidate: np.ndarray, future: np.ndarray) -> np.ndarray:
@@ -87,26 +166,46 @@ def summarise_traffic(totals: list[dict], config: Config) -> dict:
     }
 
 
+def traffic_series(bins: list[dict], widths_s: np.ndarray, packet_bits: int) -> dict:
+    """Charts over the given users; None where nothing arrived or was lost."""
+    useful, delivered, latency, lost = (
+        sum(user[key] for user in bins) for key in ("useful", "delivered", "latency_ms", "lost")
+    )
+    finished = delivered + lost
+    return {
+        "throughput_mbps": (useful * packet_bits / widths_s / 1e6).round(4).tolist(),
+        "packet_latency_ms": [
+            round(float(total / n), 2) if n else None for total, n in zip(latency, delivered)
+        ],
+        "packet_loss_pct": [
+            round(float(100 * n / all_), 3) if all_ else None for n, all_ in zip(lost, finished)
+        ],
+    }
+
+
 def _traffic(config: Config, served_by, snr, delay_ms, feeder_gateway):
     """Packets for every user. Inputs are (user, tick) for the serving link."""
     ticks = np.arange(served_by.shape[1])
     sample_ms = 1000 * max(1, config.duration_s * len(config.users) / MAX_PACKET_SAMPLES)
-    totals, packets = [], []
+    bin_s = max(1, int(np.ceil(config.duration_s / MAX_SERIES_POINTS)))
+    totals, packets, bins = [], [], []
     for u, sats in enumerate(served_by):
         up = sats >= 0
         # shortcut: idle users keep their share of capacity, reallocate it if loads become uneven
         sharing = np.maximum((served_by == sats).sum(axis=0), 1)
         rate = np.where(up, capacity_bits_per_ms(snr[u], config.radio) / sharing, 0)
         rng = np.random.default_rng([config.seed, u, 1])
-        user_totals, samples = run_traffic(
+        user_totals, samples, user_bins = run_traffic(
             rate,
             np.where(up, delay_ms[u], 0),
             np.where(up, packet_loss(snr[u], config.radio), 0),
             config.traffic,
             rng,
             sample_ms,
+            bin_s * 1000,
         )
         totals.append(user_totals)
+        bins.append(user_bins)
 
         # A packet that waited or was dropped while disconnected is drawn on the next link.
         next_up = np.minimum.accumulate(np.where(up, ticks, len(ticks))[::-1])[::-1]
@@ -117,7 +216,16 @@ def _traffic(config: Config, served_by, snr, delay_ms, feeder_gateway):
                 packets.append(
                     (round(at / 1000, 2), u, int(feeder_gateway[tick, sat]), sat, outcome)
                 )
-    return totals, sorted(packets)
+
+    end_s = ticks[-1] * TICK_MS / 1000
+    widths_s = np.minimum(bin_s, end_s - bin_s * np.arange(len(bins[0]["useful"])))
+    packet_bits = config.traffic.packet_bytes * 8
+    series = {
+        "bin_s": bin_s,
+        "all": traffic_series(bins, widths_s, packet_bits),
+        "users": [traffic_series([one], widths_s, packet_bits) for one in bins],
+    }
+    return totals, sorted(packets), series
 
 
 def simulate(config: Config) -> dict:
@@ -126,13 +234,25 @@ def simulate(config: Config) -> dict:
     stride = config.sample_s * 1000 // TICK_MS
     # Handover runs on fine ticks; only every stride-th tick is returned.
     t = np.arange((len(times) - 1) * stride + 1) * tick_s
-    sats = satellite_positions(config.constellation, t)
+    note = ""
+    if config.tle:
+        config, satellites, names, note = _real_satellites(config)
+
+        def positions(at):
+            return tle_positions(satellites, config.start_utc, at)
+    else:
+        names = [f"S{i + 1}" for i in range(config.constellation.satellites)]
+
+        def positions(at):
+            return satellite_positions(config.constellation, at)
+
+    sats = positions(t)
     feeder_km, feeder_gateway, gateway_sees = _feeder(config, sats)
 
     strategy = config.handover.strategy
     if strategy == "longest_visibility":
         future_t = t[-1] + LOOKAHEAD_S
-        future_sats = satellite_positions(config.constellation, future_t)
+        future_sats = positions(future_t)
         future_feeder_km, _, _ = _feeder(config, future_sats)
 
     users, candidates, serving, serving_snr, events, downtimes = [], [], [], [], [], []
@@ -181,7 +301,7 @@ def simulate(config: Config) -> dict:
             [None if s < 0 else round(float(row[s]), 1) for s, row in zip(served_by, snr[::stride])]
         )
 
-    traffic, packets = _traffic(
+    traffic, packets, series = _traffic(
         config, np.array(link_sats), np.array(link_snr), np.array(link_delay), feeder_gateway
     )
 
@@ -190,7 +310,9 @@ def simulate(config: Config) -> dict:
 
     all_events = sorted((e for own in events for e in own), key=lambda e: e["time"])
     return {
-        "config": config.model_dump(),
+        "config": config.model_dump(mode="json"),  # with the satellites and start actually used
+        "satellite_names": names,
+        "note": note,
         "times": times.tolist(),
         "satellites": sats[::stride].round(1).tolist(),
         "users": np.stack(users, axis=1).round(2).tolist(),
@@ -204,6 +326,8 @@ def simulate(config: Config) -> dict:
             "all": metrics(all_events, sum(downtimes), traffic),
             "users": [metrics(e, d, [t]) for e, d, t in zip(events, downtimes, traffic)],
         },
+        # Value i covers bin_s seconds from i * bin_s.
+        "series": series,
         # Sampled for animation only: (time, user, gateway, satellite, outcome).
         "packets": packets,
     }
