@@ -5,9 +5,9 @@ import pytest
 
 from ntn.config import Config, Handover
 from ntn.engine import LOOKAHEAD_S, remaining_s, simulate, summarise_handovers
-from ntn.handover import run_handover
+from ntn.handover import Paths, run_handover, run_handovers
 
-STRATEGIES = ["a3", "elevation", "longest_visibility", "conditional"]
+STRATEGIES = ["a3", "elevation", "longest_visibility", "conditional", "load_aware"]
 
 
 def run(strategy, snr, rank=None, delay=10.0, **settings):
@@ -113,4 +113,76 @@ def test_strategies_share_orbits_and_differ_in_result():
         assert r["metrics"]["all"]["handovers"] == sum(
             m["handovers"] for m in r["metrics"]["users"]
         )
-    assert len({str(r["serving"]) for r in runs.values()}) == 4
+    assert len({str(r["serving"]) for r in runs.values()}) == 5
+
+
+def run_together(*users, remaining=None, beam=None, **settings):
+    """Load-aware users. Each holds one list per satellite: the rate in dB without sharing."""
+    h = Handover(
+        strategy="load_aware", **{"time_to_trigger_ms": 500, "prepare_ms": 100, **settings}
+    )
+    rates = [np.array(user, dtype=float).T for user in users]
+    paths = [
+        Paths(
+            r,
+            np.full(r.shape, 10.0),
+            r,
+            np.full(r.shape, 1000.0) if remaining is None else np.array(remaining, float).T,
+            np.zeros(r.shape, int) if beam is None else np.full(r.shape, beam[u]),
+        )
+        for u, r in enumerate(rates)
+    ]
+    return run_handovers(paths, h, 0)
+
+
+def test_load_aware_users_spread_over_equal_satellites():
+    results = run_together(*[[[10] * 100, [10] * 100]] * 4)
+    assert [serving[-1] for serving, _, _ in results] == [0, 1, 0, 1]
+    assert all(len(events) == 1 for _, events, _ in results)
+
+
+def test_load_aware_moves_only_as_many_users_as_needed():
+    # All four start on satellite 0, then 1 appears. A second move would gain only 1.8 dB.
+    users = [[[10] * 300, [-5] * 50 + [10] * 250]] * 4
+    for hysteresis, moves in ((3, 1), (1, 2)):
+        results = run_together(*users, hysteresis_db=hysteresis)
+        assert sum(int(serving[-1]) for serving, _, _ in results) == moves
+        kinds = [e["type"] for _, events, _ in results for e in events]
+        assert kinds.count("handover") == moves and len(kinds) == 4 + moves
+
+
+def test_load_aware_ignores_a_gain_inside_the_hysteresis():
+    # Alone on satellite 1 instead of sharing 0 gives 3 dB, less the 2 dB weaker signal.
+    users = [[[10] * 200, [-5] * 50 + [8] * 150]] * 2
+    assert all(len(events) == 1 for _, events, _ in run_together(*users))
+    moved = [len(events) for _, events, _ in run_together(*users, hysteresis_db=0.5)]
+    assert sorted(moved) == [1, 2]
+
+
+def test_load_aware_leaves_before_its_satellite_sets():
+    left = np.arange(300)[::-1] / 10  # satellite 0 sets at the end
+    signal = [[10] * 300, [8] * 300]
+    [(serving, events, _)] = run_together(signal, remaining=[left, [1000] * 300])
+    assert [e["type"] for e in events] == ["connected", "handover"]
+    # 10 s before the end, plus time to trigger and preparation.
+    assert 20 < events[1]["time"] < 21.5
+
+
+def test_load_aware_shares_only_within_a_beam():
+    same, apart = ([[[10] * 100, [6] * 100]] * 2 for _ in range(2))
+    assert [s[-1] for s, _, _ in run_together(*same, beam=[0, 0], hysteresis_db=0)] == [0, 0]
+    crowded = [[[10] * 100, [9] * 100]] * 2
+    assert [s[-1] for s, _, _ in run_together(*crowded, beam=[0, 0])] == [0, 1]
+    assert [s[-1] for s, _, _ in run_together(*crowded, beam=[0, 1])] == [0, 0]
+    assert [s[-1] for s, _, _ in run_together(*apart, beam=[0, 1])] == [0, 0]
+
+
+def test_load_aware_relieves_a_crowded_satellite():
+    crowd = [{"name": f"User {i}", "lat": 48 + i / 10, "lon": 5} for i in range(10)]
+    loss = {
+        s: simulate(
+            Config(duration_s=600, users=crowd, handover={"strategy": s})
+        )["metrics"]["all"]["packet_loss_pct"]
+        for s in ("a3", "load_aware")
+    }
+    assert loss["load_aware"] < loss["a3"]

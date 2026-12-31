@@ -11,16 +11,22 @@ import Earth from './scene/Earth'
 import { addRun, type Run } from './runs'
 import type { Clock } from './scene/geometry'
 import Network from './scene/Network'
+import { findScenario, SCENARIOS } from './scenarios'
+import { runTrials, type Study } from './trials'
 
 const MAX_LISTED = 3
 
 export default function App() {
   const [config, setConfig] = useState<Config | null>(null)
+  /** The backend's own settings, from the first run. */
+  const [defaults, setDefaults] = useState<Config | null>(null)
   const [runs, setRuns] = useState<Run[]>([])
   const [currentId, setCurrentId] = useState(0)
   const [tab, setTab] = useState<'3d' | 'analysis'>('3d')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [study, setStudy] = useState<Study | null>(null)
+  const stopStudy = useRef<AbortController>(null)
   const [selected, setSelected] = useState<number | null>(null)
   const [showCoverage, setShowCoverage] = useState(true)
   const [showPackets, setShowPackets] = useState(true)
@@ -43,6 +49,7 @@ export default function App() {
     setError(null)
     try {
       const next = await simulate(input)
+      setDefaults((old) => old ?? next.config)
       const id = nextId.current++
       setRuns((old) => addRun(old, id, next))
       // Keep the full TLE text, so other settings can pick other satellites from it.
@@ -78,9 +85,30 @@ export default function App() {
       setBusy(false)
     }
   }
+
+  const runMany = async (input: Config, defaults: Config, trials: number) => {
+    const stop = new AbortController()
+    stopStudy.current = stop
+    // Every strategy runs, so the chosen one does not make the settings custom.
+    const handover = { ...input.handover, strategy: defaults.handover.strategy }
+    const scenario = SCENARIOS[findScenario(defaults, { ...input, handover })]?.label ?? 'Custom settings'
+    setError(null)
+    setStudy({ config: input, scenario, trials, done: [], running: true, error: null })
+    setTab('analysis')
+    try {
+      await runTrials(input, trials, stop.signal, (trial) =>
+        setStudy((old) => old && { ...old, done: [...old.done, trial] }),
+      )
+    } catch (e) {
+      if (!stop.signal.aborted) setStudy((old) => old && { ...old, error: (e as Error).message })
+      stop.abort()
+    } finally {
+      setStudy((old) => old && { ...old, running: false })
+    }
+  }
   useEffect(() => void run({}), [])
 
-  if (!result || !config)
+  if (!result || !config || !defaults)
     return (
       <main className="start">
         {error ? (
@@ -109,7 +137,18 @@ export default function App() {
   }
   return (
     <main className="app">
-      <ConfigPanel config={config} busy={busy} error={error} onChange={setConfig} onRun={(all) => (all ? runAll(config) : run(config))} />
+      <ConfigPanel
+        config={config}
+        defaults={defaults}
+        busy={busy || !!study?.running}
+        error={error}
+        onChange={setConfig}
+        onRun={(mode, trials) => {
+          if (mode === 'many') runMany(config, defaults, trials)
+          else if (mode === 'all') runAll(config)
+          else run(config)
+        }}
+      />
       <nav className="tabs">
         <button aria-pressed={tab === '3d'} onClick={() => setTab('3d')}>
           3D view
@@ -120,6 +159,8 @@ export default function App() {
       </nav>
       {tab === 'analysis' && (
         <Analysis
+          study={study}
+          onCancelStudy={() => stopStudy.current?.abort()}
           runs={runs}
           currentId={currentId}
           onChange={(id, change) => setRuns(runs.map((r) => (r.id === id ? { ...r, ...change } : r)))}
@@ -183,7 +224,7 @@ export default function App() {
         <p className="hint">Select a user to show only their links, results and events.</p>
         <label className="check">
           <input type="checkbox" checked={showCoverage} onChange={(e) => setShowCoverage(e.target.checked)} />
-          Show coverage areas
+          Show coverage areas{result.config.radio.beams && ' and beams'}
         </label>
         <label className="check">
           <input type="checkbox" checked={showPackets} onChange={(e) => setShowPackets(e.target.checked)} />
@@ -192,6 +233,7 @@ export default function App() {
         <ul className="legend">
           <li className="serving">Serving link, weak to strong signal</li>
           <li className="usable">Other satellite in view</li>
+          {result.config.radio.beams && <li className="beam">Serving beam on the ground</li>}
           <li className="gateway">Gateway and feeder link</li>
           <li className="packet">Packet, sampled and slowed down; red if lost</li>
           <li className="handover">Handover</li>

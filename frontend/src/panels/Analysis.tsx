@@ -1,9 +1,13 @@
 import { useState } from 'react'
 import { differences, download, eventLog, fullJson, MAX_RUNS, metricsCsv, metricsOf, type Run, seriesCsv } from '../runs'
+import type { Study } from '../trials'
 import { metricRows } from './MetricsPanel'
 import SeriesChart, { Swatch } from './SeriesChart'
+import StudyResults from './StudyResults'
 
 interface Props {
+  study: Study | null
+  onCancelStudy: () => void
   runs: Run[]
   currentId: number
   onChange: (id: number, change: Partial<Run>) => void
@@ -12,7 +16,7 @@ interface Props {
   onOpen: (id: number) => void
 }
 
-export default function Analysis({ runs, currentId, onChange, onRemove, onOpen }: Props) {
+export default function Analysis({ study, onCancelStudy, runs, currentId, onChange, onRemove, onOpen }: Props) {
   const [user, setUser] = useState<string | null>(null)
   const shown = runs.filter((r) => r.shown)
   const users = [...new Set(shown.flatMap((r) => r.result.config.users.map((u) => u.name)))]
@@ -25,6 +29,7 @@ export default function Analysis({ runs, currentId, onChange, onRemove, onOpen }
 
   return (
     <section className="analysis" aria-label="Analysis">
+      {study && <StudyResults study={study} onCancel={onCancelStudy} />}
       <h2>Runs</h2>
       <p className="hint">
         Every simulation you run is added here. The last {MAX_RUNS} are kept until you close the page.

@@ -1,3 +1,5 @@
+from typing import NamedTuple
+
 import numpy as np
 
 from .config import Handover
@@ -5,17 +7,72 @@ from .config import Handover
 TICK_MS = 100
 
 
+class Paths(NamedTuple):
+    """One user's links through every satellite, all (tick, satellite)."""
+
+    snr: np.ndarray  # dB, -inf where out of view; includes interference
+    delay_ms: np.ndarray  # one way, user to gateway
+    # What the strategy maximises: SNR in dB (a3, conditional), elevation in degrees, remaining
+    # visible time in seconds, or the rate in dB of a beam without other users (load_aware).
+    rank: np.ndarray
+    # Only for load_aware: seconds until out of view, and which beam points at the user.
+    remaining_s: np.ndarray | None = None
+    beam: np.ndarray | None = None
+
+
 def run_handover(
     snr: np.ndarray, delay_ms: np.ndarray, rank: np.ndarray, h: Handover, min_snr_db: float
 ):
-    """Run one user's handovers with the configured strategy.
+    """Run one user's handovers. See run_handovers."""
+    return run_handovers([Paths(snr, delay_ms, rank)], h, min_snr_db)[0]
 
-    All arrays are (tick, satellite). snr is -inf where a satellite is out of view.
-    delay_ms is one way, user to gateway. rank is what the strategy maximises: SNR in dB
-    (a3, conditional), elevation in degrees, or remaining visible time in seconds.
-    Returns the serving satellite per tick (-1 while disconnected), the events, and the
-    total time without a connection in ms.
+
+def run_handovers(links: list[Paths], h: Handover, min_snr_db: float) -> list[tuple]:
+    """Run every user's handovers together with the configured strategy.
+
+    Returns per user the serving satellite per tick (-1 while disconnected), the events, and
+    the total time without a connection in ms.
     """
+    shared_db = (10 * np.log10(np.arange(1, len(links) + 1))).tolist()
+
+    def ranking(u):
+        rank, beam = links[u].rank, links[u].beam
+        if h.strategy != "load_aware":
+            return rank.__getitem__
+
+        def shared(i):
+            others = {}  # users in the beam that would serve this user, per satellite
+            for v, s in enumerate(attached):
+                if s >= 0 and v != u and links[v].beam[i, s] == beam[i, s]:
+                    others[s] = others.get(s, 0) + 1
+            row = rank[i].copy()
+            for s, n in others.items():
+                row[s] -= shared_db[n]
+            return row
+
+        return shared
+
+    attached = []
+    users = [_steps(link, ranking(u), h, min_snr_db) for u, link in enumerate(links)]
+    attached += [next(user) for user in users]
+    results = [None] * len(users)
+    for _ in range(len(links[0].snr)):
+        # Users decide in turn, so each sees the choices made before it and they do not all rush.
+        for u, user in enumerate(users):
+            try:
+                attached[u] = next(user)
+            except StopIteration as finished:
+                results[u] = finished.value
+    return results
+
+
+def _steps(link: Paths, rank_at, h: Handover, min_snr_db: float):
+    """One user as a generator: each step runs a tick.
+
+    Yields the satellite the user counts towards, which is the target once a handover starts,
+    or -1. rank_at gives the ranking of all satellites at a tick.
+    """
+    snr, delay_ms = link.snr, link.delay_ms
     suitable = snr >= min_snr_db
     serving = np.full(len(snr), -1)
     conditional = h.strategy == "conditional"
@@ -57,7 +114,9 @@ def run_handover(
         done_at = from_ms + h.execute_ms + 4 * delay_ms[i, satellite]
 
     for i in range(len(snr)):
+        yield {"connected": current, "disconnected": -1}.get(phase, target)
         now = i * TICK_MS
+        rank = rank_at(i)
 
         if phase == "executing":
             if now < done_at:
@@ -82,7 +141,7 @@ def run_handover(
         elif phase == "disconnected":
             if now < retry_at or not suitable[i].any():
                 continue
-            best = int(np.argmax(np.where(suitable[i], rank[i], -np.inf)))
+            best = int(np.argmax(np.where(suitable[i], rank, -np.inf)))
             kind = "reconnected" if events else "connected"
             record(kind, now, to=best, interruption_ms=now - lost_at)
             connect(best, now)
@@ -93,7 +152,7 @@ def run_handover(
             if prepared.any():
                 # Conditional handover lets the user move to a prepared satellite by itself.
                 trigger_at = now
-                execute(int(np.argmax(np.where(prepared, rank[i], -np.inf))), now)
+                execute(int(np.argmax(np.where(prepared, rank, -np.inf))), now)
                 continue
             if phase == "preparing":
                 record("handover_failed", now, current, target, reason="source link lost")
@@ -112,24 +171,28 @@ def run_handover(
             continue
 
         if h.strategy == "longest_visibility":
-            leaving = rank[i, current] <= h.visibility_lead_s
-            better = suitable[i] & leaving & (rank[i] > rank[i, current])
+            leaving = rank[current] <= h.visibility_lead_s
+            better = suitable[i] & leaving & (rank > rank[current])
+        elif h.strategy == "load_aware":
+            # Rate alone would hold on to a satellite until it sets.
+            staying = link.remaining_s[i] > h.visibility_lead_s
+            better = suitable[i] & staying & (~staying[current] | (rank > rank[current] + margin))
         else:
-            better = suitable[i] & (rank[i] > rank[i, current] + margin)
+            better = suitable[i] & (rank > rank[current] + margin)
         better_since = np.where(better, np.minimum(better_since, now), np.inf)
         ready = now - better_since >= trigger_ticks_ms
 
         # Measurement report to the network, preparation, then the command back.
         prepare_done = now + h.prepare_ms + 2 * delay_ms[i, current]
         if conditional:
-            near = suitable[i] & (rank[i] > rank[i, current] - h.prepare_margin_db)
+            near = suitable[i] & (rank > rank[current] - h.prepare_margin_db)
             near[current] = False
             prepared_at = np.where(near, np.minimum(prepared_at, prepare_done), np.inf)
             ready &= prepared_at <= now
         if not ready.any():
             continue
 
-        target = int(np.argmax(np.where(ready, rank[i], -np.inf)))
+        target = int(np.argmax(np.where(ready, rank, -np.inf)))
         trigger_at = better_since[target] + trigger_ticks_ms
         if conditional:
             execute(target, now)

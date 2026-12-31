@@ -4,6 +4,7 @@ import { useLayoutEffect, useMemo, useRef } from 'react'
 import {
   BufferAttribute,
   Color,
+  DoubleSide,
   DynamicDrawUsage,
   type Group,
   type InstancedMesh,
@@ -12,10 +13,13 @@ import {
   type Points,
   type Mesh,
   type MeshBasicMaterial,
+  Uint16BufferAttribute,
   Vector3,
 } from 'three'
 import { PACKET_LOST_BUFFER, PACKET_LOST_RADIO, type Result } from '../api'
 import {
+  BEAM_POINTS,
+  beamOutline,
   type Clock,
   coverageAngle,
   EARTH_RADIUS_KM,
@@ -35,6 +39,7 @@ const COLORS = {
   gateway: '#b9a3f0',
   user: '#ffffff',
   packet: '#ffe08a',
+  beam: '#8ff5e9',
 }
 const idle = new Color(COLORS.idle)
 const usable = new Color(COLORS.usable)
@@ -61,10 +66,11 @@ interface Props {
 }
 
 export default function Network({ result, clock, selected, showCoverage, showPackets, onTick }: Props) {
-  const { config, satellites, users, gateways, candidates, gateway_links, serving, snr, events, packets, times } = result
+  const { config, satellites, users, gateways, candidates, gateway_links, serving, snr, beams, events, packets, times } = result
   const count = result.satellite_names.length
   const satRef = useRef<InstancedMesh>(null!)
   const capRefs = useRef<(Mesh | null)[]>([])
+  const beamRef = useRef<Mesh>(null!)
   const linkRef = useRef<LineSegments>(null!)
   const orbitRef = useRef<Group>(null!)
   const packetRef = useRef<Points>(null!)
@@ -96,6 +102,11 @@ export default function Network({ result, clock, selected, showCoverage, showPac
     return {
       position: make(links),
       color: make(links),
+      beamPosition: make(users[0].length * BEAM_POINTS),
+      // Each beam is a fan of triangles around its first point.
+      beamIndex: new Uint16BufferAttribute(users[0].flatMap((_, u) =>
+        Array.from({ length: BEAM_POINTS - 2 }, (_, i) => [0, i + 1, i + 2].map((p) => u * BEAM_POINTS + p)).flat(),
+      ), 1),
       packetPosition: make(packets.length),
       packetColor: make(packets.length),
     }
@@ -112,6 +123,7 @@ export default function Network({ result, clock, selected, showCoverage, showPac
       sats: Array.from({ length: count }, () => new Vector3()),
       user: new Vector3(),
       dir: new Vector3(),
+      origin: new Vector3(),
       color: new Color(),
       matrix: new Matrix4(),
     }),
@@ -122,6 +134,7 @@ export default function Network({ result, clock, selected, showCoverage, showPac
   useLayoutEffect(() => {
     satRef.current.frustumCulled = false
     linkRef.current.frustumCulled = false
+    beamRef.current.frustumCulled = false
     packetRef.current.frustumCulled = false
   }, [])
 
@@ -141,7 +154,7 @@ export default function Network({ result, clock, selected, showCoverage, showPac
     const sample = clock.time / config.sample_s
     const step = Math.min(Math.floor(sample), times.length - 1)
     const at = Math.min(sample, times.length - 1)
-    const { sats, user, dir, color, matrix } = scratch
+    const { sats, user, dir, origin, color, matrix } = scratch
     const shown = (u: number) => selected === null || selected === u
     const inView = new Set(candidates[step].filter((_, u) => shown(u)).flat())
     const active = new Set(serving[step].filter((_, u) => shown(u)))
@@ -199,6 +212,22 @@ export default function Network({ result, clock, selected, showCoverage, showPac
     buffers.position.needsUpdate = true
     buffers.color.needsUpdate = true
 
+    beamRef.current.visible = showCoverage && config.radio.beams
+    if (beamRef.current.visible) {
+      const radius = Math.sin((config.radio.beam_width_deg / 2) * (Math.PI / 180))
+      const from = Math.min(step, times.length - 2)
+      beams[step].forEach((centre, u) => {
+        const s = serving[step][u]
+        const first = u * BEAM_POINTS
+        if (centre && s !== null && shown(u)) {
+          interpolate(satellites, from, s, origin)
+          interpolate(satellites, from + 1, s, dir).sub(origin)
+          beamOutline(sats[s], dir, centre, radius, buffers.beamPosition, first)
+        } else for (let i = 0; i < BEAM_POINTS; i++) buffers.beamPosition.setXYZ(first + i, 0, 0, 0)
+      })
+      buffers.beamPosition.needsUpdate = true
+    }
+
     if (showPackets) {
       const trip = PACKET_SECONDS * clock.speed
       // Packets are in time order, so find the first one still on its way.
@@ -252,6 +281,13 @@ export default function Network({ result, clock, selected, showCoverage, showPac
           <meshBasicMaterial color={COLORS.serving} transparent opacity={0.1} depthWrite={false} />
         </mesh>
       ))}
+
+      <mesh ref={beamRef}>
+        <bufferGeometry index={buffers.beamIndex}>
+          <primitive object={buffers.beamPosition} attach="attributes-position" />
+        </bufferGeometry>
+        <meshBasicMaterial color={COLORS.beam} transparent opacity={0.5} depthWrite={false} side={DoubleSide} />
+      </mesh>
 
       <lineSegments ref={linkRef}>
         <bufferGeometry>

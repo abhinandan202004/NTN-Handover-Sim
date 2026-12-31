@@ -78,12 +78,20 @@ class Radio(Model):
     shadowing_db: float = Field(1.8, ge=0, le=15)  # TR 38.811 line of sight: rural 1.8, urban 4
     shadowing_time_s: float = Field(20, ge=0.1, le=600)
     min_snr_db: float = Field(-6, ge=-20, le=30)
-    bandwidth_mhz: float = Field(1, ge=0.1, le=400)  # per satellite, shared by its users
+    bandwidth_mhz: float = Field(1, ge=0.1, le=400)  # per beam, shared by its users
     loss_at_min_snr_pct: float = Field(10, ge=0, le=100)
+    # Without beams, a satellite aims full power at every user and nothing interferes.
+    beams: bool = True
+    beam_width_deg: float = Field(4.4127, ge=1, le=30)  # between the half-power edges
+    frequency_reuse: Literal[1, 3] = 3
+    neighbour_load_pct: float = Field(100, ge=0, le=100)  # how often other beams transmit
+    beam_change_ms: float = Field(50, ge=0, le=1000)
 
 
 class Handover(Model):
-    strategy: Literal["a3", "elevation", "longest_visibility", "conditional"] = "a3"
+    strategy: Literal["a3", "elevation", "longest_visibility", "conditional", "load_aware"] = (
+        "a3"
+    )
     hysteresis_db: float = Field(3, ge=0, le=20)
     elevation_margin_deg: float = Field(5, ge=0, le=45)
     visibility_lead_s: float = Field(10, ge=0, le=300)
@@ -134,6 +142,8 @@ class Config(Model):
     handover: Handover = Handover()
     traffic: Traffic = Traffic()
     seed: int = Field(1, ge=0, le=2**31 - 1)
+    # Moves the satellites on before the run begins. Users still begin at their start points.
+    start_offset_s: int = Field(0, ge=0, le=86400)
     duration_s: int = Field(1200, ge=10, le=3600)
     sample_s: int = Field(2, ge=1, le=10)
     min_elevation_deg: float = Field(10, ge=0, le=80)

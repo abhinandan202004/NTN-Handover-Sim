@@ -1,12 +1,15 @@
 import type { Config, Constellation, Gateway, Handover, Radio, Strategy, Traffic, User } from '../api'
+import { applyScenario, findScenario, SCENARIOS } from '../scenarios'
+import { MAX_TRIALS } from '../stats'
 
 interface Props {
   config: Config
+  defaults: Config
   busy: boolean
   error: string | null
   onChange: (config: Config) => void
-  /** all: run once with every strategy. */
-  onRun: (all: boolean) => void
+  /** all: run once with every strategy. many: repeat that for a number of trials. */
+  onRun: (mode: 'one' | 'all' | 'many', trials: number) => void
 }
 
 type FieldSpec<T> = [key: keyof T, label: string, min: number, max: number]
@@ -19,6 +22,7 @@ const CONSTELLATION: FieldSpec<Constellation>[] = [
   ['inclination_deg', 'Inclination (°)', 0, 180],
 ]
 const HYSTERESIS: FieldSpec<Handover> = ['hysteresis_db', 'Hysteresis (dB)', 0, 20]
+const VISIBILITY_LEAD: FieldSpec<Handover> = ['visibility_lead_s', 'Switch before exit (s)', 0, 300]
 /** Each strategy, with the settings only it uses. */
 export const STRATEGIES: Record<Strategy, { label: string; hint: string; specs: FieldSpec<Handover>[] }> = {
   a3: {
@@ -34,12 +38,17 @@ export const STRATEGIES: Record<Strategy, { label: string; hint: string; specs: 
   longest_visibility: {
     label: 'Longest visibility',
     hint: 'Stay until the satellite is about to leave, then pick the one that stays in view longest.',
-    specs: [['visibility_lead_s', 'Switch before exit (s)', 0, 300]],
+    specs: [VISIBILITY_LEAD],
   },
   conditional: {
     label: 'Conditional handover',
     hint: 'Prepare nearby satellites early, so the user can switch without waiting for a command.',
     specs: [HYSTERESIS, ['prepare_margin_db', 'Prepare within (dB)', 0, 30]],
+  },
+  load_aware: {
+    label: 'Load-aware',
+    hint: 'Switch when another satellite offers a higher data rate, counting the users already on it, or when this one is about to leave. 3 dB is about twice the rate.',
+    specs: [HYSTERESIS, VISIBILITY_LEAD],
   },
 }
 const HANDOVER: FieldSpec<Handover>[] = [
@@ -56,9 +65,14 @@ const RADIO: FieldSpec<Radio>[] = [
   ['extra_loss_db', 'Extra loss (dB)', 0, 60],
   ['shadowing_db', 'Shadowing (dB)', 0, 15],
   ['shadowing_time_s', 'Shadowing time (s)', 0.1, 600],
-  ['min_snr_db', 'Minimum SNR (dB)', -20, 30],
-  ['loss_at_min_snr_pct', 'Loss at min. SNR (%)', 0, 100],
+  ['min_snr_db', 'Min. signal quality (dB)', -20, 30],
+  ['loss_at_min_snr_pct', 'Loss at min. quality (%)', 0, 100],
   ['bandwidth_mhz', 'Bandwidth (MHz)', 0.1, 400],
+]
+const BEAMS: FieldSpec<Radio>[] = [
+  ['beam_width_deg', 'Beam width (°)', 1, 30],
+  ['neighbour_load_pct', 'Neighbour load (%)', 0, 100],
+  ['beam_change_ms', 'Beam change (ms)', 0, 1000],
 ]
 const TRAFFIC: FieldSpec<Traffic>[] = [
   ['rate_mbps', 'Rate per user (Mbps)', 0.01, 100],
@@ -197,8 +211,10 @@ function TleInput(props: { config: Config; text: string; onChange: (config: Conf
   )
 }
 
-export default function ConfigPanel({ config, busy, error, onChange, onRun }: Props) {
+export default function ConfigPanel({ config, defaults, busy, error, onChange, onRun }: Props) {
   const strategy = STRATEGIES[config.handover.strategy]
+  const scenario = findScenario(defaults, config)
+  const setRadio = (radio: Radio) => onChange({ ...config, radio })
   const setHandover = (handover: Handover) => onChange({ ...config, handover })
   return (
     <form
@@ -206,12 +222,34 @@ export default function ConfigPanel({ config, busy, error, onChange, onRun }: Pr
       onSubmit={(e) => {
         e.preventDefault()
         const { submitter } = e.nativeEvent as SubmitEvent
-        onRun((submitter as HTMLButtonElement | null)?.value === 'all')
+        const mode = (submitter as HTMLButtonElement | null)?.value
+        const trials = Number(new FormData(e.currentTarget).get('trials'))
+        onRun(mode === 'all' || mode === 'many' ? mode : 'one', trials)
       }}
       // A closed <details> hides its invalid field, so the browser could not point to it.
       onInvalidCapture={(e) => (e.target as HTMLElement).closest('details')?.setAttribute('open', '')}
     >
       <h1>NTN Handover Simulator</h1>
+      <fieldset>
+        <legend>Scenario</legend>
+        <select
+          aria-label="Scenario"
+          value={scenario}
+          onChange={(e) => onChange(applyScenario(defaults, SCENARIOS[Number(e.target.value)]))}
+        >
+          {scenario < 0 && (
+            <option value={-1} disabled>
+              Custom settings
+            </option>
+          )}
+          {SCENARIOS.map(({ label }, i) => (
+            <option key={label} value={i}>
+              {label}
+            </option>
+          ))}
+        </select>
+        <p className="hint">{SCENARIOS[scenario]?.hint ?? 'Choosing a scenario replaces all your settings.'}</p>
+      </fieldset>
       <fieldset>
         <legend>Satellites</legend>
         <label>
@@ -282,7 +320,36 @@ export default function ConfigPanel({ config, busy, error, onChange, onRun }: Pr
       </fieldset>
       <fieldset>
         <legend>Radio link</legend>
-        <Fields value={config.radio} specs={RADIO} onChange={(radio) => onChange({ ...config, radio })} />
+        <Fields value={config.radio} specs={RADIO} onChange={setRadio} />
+      </fieldset>
+      <fieldset>
+        <legend>Beams</legend>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={config.radio.beams}
+            onChange={(e) => setRadio({ ...config.radio, beams: e.target.checked })}
+          />
+          Use beams and interference
+        </label>
+        {config.radio.beams ? (
+          <>
+            <p className="hint">Narrow beams move with the satellite. Users in one beam share its bandwidth.</p>
+            <label>
+              Frequency reuse
+              <select
+                value={config.radio.frequency_reuse}
+                onChange={(e) => setRadio({ ...config.radio, frequency_reuse: Number(e.target.value) as 1 | 3 })}
+              >
+                <option value={3}>3: neighbours use other frequencies</option>
+                <option value={1}>1: all beams use the same frequency</option>
+              </select>
+            </label>
+            <Fields value={config.radio} specs={BEAMS} onChange={setRadio} />
+          </>
+        ) : (
+          <p className="hint">Satellites aim full power at every user, without interference.</p>
+        )}
       </fieldset>
       <NodeList
         title="Users"
@@ -306,6 +373,20 @@ export default function ConfigPanel({ config, busy, error, onChange, onRun }: Pr
         <button value="all" disabled={busy}>
           Compare all strategies
         </button>
+        <div className="many">
+          <button value="many" disabled={busy} title="Repeat the comparison with other seeds and start times, and show averages">
+            Average over many runs
+          </button>
+          <input
+            type="number"
+            name="trials"
+            aria-label="Number of runs per strategy"
+            required
+            min={3}
+            max={MAX_TRIALS}
+            defaultValue={10}
+          />
+        </div>
       </div>
     </form>
   )

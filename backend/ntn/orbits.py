@@ -74,6 +74,15 @@ def user_positions(user: User, t: np.ndarray) -> np.ndarray:
     return np.cos(angle) * start + np.sin(angle) * EARTH_RADIUS_KM * direction
 
 
+def satellite_axes(sats):
+    """Unit vectors (forward, side) of each satellite, for positions (time, sat, 3)."""
+    up = sats / np.linalg.norm(sats, axis=-1, keepdims=True)
+    motion = np.gradient(sats, axis=0)
+    forward = motion - (motion * up).sum(axis=-1, keepdims=True) * up
+    forward /= np.linalg.norm(forward, axis=-1, keepdims=True)
+    return forward, np.cross(up, forward)
+
+
 def elevation_deg(ground: np.ndarray, sats: np.ndarray) -> np.ndarray:
     """ground (time, node, 3), sats (time, sat, 3) -> (time, node, sat)."""
     to_sat = sats[:, None] - ground[:, :, None]

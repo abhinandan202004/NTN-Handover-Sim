@@ -4,12 +4,23 @@ import numpy as np
 from sgp4.api import Satrec
 from sgp4.conveniences import sat_epoch_datetime
 
-from .channel import capacity_bits_per_ms, packet_loss, propagation_ms, shadowing_db, snr_db
+from .channel import (
+    GRID,
+    beam_radius,
+    beam_sinr_db,
+    capacity_bits_per_ms,
+    nearest_beam,
+    packet_loss,
+    propagation_ms,
+    shadowing_db,
+    snr_db,
+)
 from .config import Config, parse_tle
-from .handover import TICK_MS, run_handover
+from .handover import TICK_MS, Paths, run_handovers
 from .orbits import (
     elevation_deg,
     ground_position,
+    satellite_axes,
     satellite_positions,
     tle_positions,
     user_positions,
@@ -20,6 +31,7 @@ LOOKAHEAD_S = np.arange(5, 3601, 5)  # longer than any pass at the allowed altit
 MAX_PACKET_SAMPLES = 6000
 MAX_SERIES_POINTS = 120
 MAX_SATELLITES = 50
+BEAM_ROW = 1000  # packs both grid coordinates of a beam into one number
 MAX_TLE_AGE = timedelta(days=30)  # SGP4 drifts too far beyond this
 
 
@@ -87,7 +99,9 @@ def _real_satellites(config: Config):
     satellites = [Satrec.twoline2rv(first, second) for _, first, second in entries]
     epochs = [sat_epoch_datetime(s).replace(tzinfo=None) for s in satellites]
     start = config.start_utc or max(epochs).replace(microsecond=0)
-    config = config.model_copy(update={"start_utc": start})
+    start += timedelta(seconds=config.start_offset_s)
+    # The offset is now part of the start time, so the returned config repeats this run.
+    config = config.model_copy(update={"start_utc": start, "start_offset_s": 0})
 
     ends = tle_positions(satellites, start, np.array([0.0, config.duration_s]))
     good = [
@@ -128,6 +142,16 @@ def remaining_s(candidate: np.ndarray, future: np.ndarray) -> np.ndarray:
         remaining[i] = left
         left = left + TICK_MS / 1000
     return remaining
+
+
+def beam_changes(served_by: np.ndarray, beam: np.ndarray, change_ms: float):
+    """Per tick: whether the serving satellite switched beams, and the share of time left to send."""
+    changed = np.zeros(len(beam), bool)
+    changed[1:] = (served_by[1:] >= 0) & (served_by[1:] == served_by[:-1]) & (beam[1:] != beam[:-1])
+    # Spread each interruption over the ticks it covers.
+    whole, part = divmod(change_ms / TICK_MS, 1)
+    shape = np.append(np.ones(int(whole)), part)
+    return changed, np.maximum(0, 1 - np.convolve(changed, shape)[: len(beam)])
 
 
 def summarise_handovers(events: list[dict], downtime_ms: float) -> dict:
@@ -183,7 +207,7 @@ def traffic_series(bins: list[dict], widths_s: np.ndarray, packet_bits: int) -> 
     }
 
 
-def _traffic(config: Config, served_by, snr, delay_ms, feeder_gateway):
+def _traffic(config: Config, served_by, beam, sending, snr, delay_ms, feeder_gateway):
     """Packets for every user. Inputs are (user, tick) for the serving link."""
     ticks = np.arange(served_by.shape[1])
     sample_ms = 1000 * max(1, config.duration_s * len(config.users) / MAX_PACKET_SAMPLES)
@@ -192,8 +216,8 @@ def _traffic(config: Config, served_by, snr, delay_ms, feeder_gateway):
     for u, sats in enumerate(served_by):
         up = sats >= 0
         # shortcut: idle users keep their share of capacity, reallocate it if loads become uneven
-        sharing = np.maximum((served_by == sats).sum(axis=0), 1)
-        rate = np.where(up, capacity_bits_per_ms(snr[u], config.radio) / sharing, 0)
+        sharing = np.maximum(((served_by == sats) & (beam == beam[u])).sum(axis=0), 1)
+        rate = np.where(up, sending[u] * capacity_bits_per_ms(snr[u], config.radio) / sharing, 0)
         rng = np.random.default_rng([config.seed, u, 1])
         user_totals, samples, user_bins = run_traffic(
             rate,
@@ -244,20 +268,23 @@ def simulate(config: Config) -> dict:
         names = [f"S{i + 1}" for i in range(config.constellation.satellites)]
 
         def positions(at):
-            return satellite_positions(config.constellation, at)
+            return satellite_positions(config.constellation, config.start_offset_s + at)
 
     sats = positions(t)
     feeder_km, feeder_gateway, gateway_sees = _feeder(config, sats)
 
+    radio = config.radio
+    if radio.beams:
+        forward, side = satellite_axes(sats)
+
     strategy = config.handover.strategy
-    if strategy == "longest_visibility":
+    if strategy in ("longest_visibility", "load_aware"):
         future_t = t[-1] + LOOKAHEAD_S
         future_sats = positions(future_t)
         future_feeder_km, _, _ = _feeder(config, future_sats)
 
-    users, candidates, serving, serving_snr, events, downtimes = [], [], [], [], [], []
-    link_sats, link_snr, link_delay = [], [], []
-    for u, user in enumerate(config.users):
+    def prepare(u, user):
+        """Track, usable satellites, links and serving beam centres of one user."""
         track = user_positions(user, t)
         distance, elevation = _view(track, sats)
         # Satellites only relay, so a usable one must also reach a gateway.
@@ -265,48 +292,95 @@ def simulate(config: Config) -> dict:
 
         # Seeding per user keeps one user's fading unchanged when others are added.
         rng = np.random.default_rng([config.seed, u])
-        snr = snr_db(distance, config.radio)
-        snr += shadowing_db(*snr.shape, tick_s, config.radio, rng)
+        snr = snr_db(distance, radio)
+        snr += shadowing_db(*snr.shape, tick_s, radio, rng)
         snr[~candidate] = -np.inf
 
-        rank = snr
+        beam = np.zeros(snr.shape, np.int32)
+        if radio.beams:
+            i, s = np.nonzero(candidate)
+            to_user = (track[i] - sats[i, s]) / distance[i, s, None]
+            uv = np.stack(
+                [(to_user * forward[i, s]).sum(axis=1), (to_user * side[i, s]).sum(axis=1)], axis=1
+            )
+            grid = nearest_beam(uv, radio)
+            snr[i, s] = beam_sinr_db(snr[i, s], uv, grid, radio)
+            beam[i, s] = grid[:, 0] * BEAM_ROW + grid[:, 1]
+
+        rank, remaining = snr, None
         if strategy == "elevation":
             rank = elevation
-        elif strategy == "longest_visibility":
+        elif strategy in ("longest_visibility", "load_aware"):
             _, future_elevation = _view(user_positions(user, future_t), future_sats)
             future = (future_elevation >= config.min_elevation_deg) & np.isfinite(future_feeder_km)
-            rank = remaining_s(candidate, future)
+            rank = remaining = remaining_s(candidate, future)
+        if strategy == "load_aware":
+            with np.errstate(divide="ignore"):  # no signal, no rate
+                rank = 10 * np.log10(capacity_bits_per_ms(snr, radio))
 
         delay_ms = propagation_ms(distance + feeder_km)
-        served_by, user_events, downtime = run_handover(
-            snr,
-            delay_ms,
-            rank,
-            config.handover,
-            config.radio.min_snr_db,
-        )
+        return track, candidate, Paths(snr, delay_ms, rank, remaining, beam)
+
+    def run_all():
+        """Every user's preparation and handover results."""
+        everyone = list(enumerate(config.users))
+        # Only load-aware users affect each other. Others run one by one to save memory.
+        groups = [everyone] if strategy == "load_aware" else [[one] for one in everyone]
+        for group in groups:
+            prepared = [prepare(u, user) for u, user in group]
+            links = [link for _, _, link in prepared]
+            results = run_handovers(links, config.handover, radio.min_snr_db)
+            yield from zip(prepared, results)
+
+    users, candidates, serving, serving_snr, events, downtimes = [], [], [], [], [], []
+    link_sats, link_beam, link_sending, link_snr, link_delay = [], [], [], [], []
+    beams, changes = [], []
+    for u, (prepared, handovers) in enumerate(run_all()):
+        track, candidate, link = prepared
+        snr = link.snr
+        served_by, user_events, downtime = handovers
         events.append([{"user": u, **event} for event in user_events])
         downtimes.append(downtime)
 
         # Values while disconnected (index -1) are ignored later.
         link_sats.append(served_by)
         link_snr.append(snr[np.arange(len(t)), served_by])
-        link_delay.append(delay_ms[np.arange(len(t)), served_by])
+        link_delay.append(link.delay_ms[np.arange(len(t)), served_by])
+        beam = link.beam[np.arange(len(t)), served_by]
+        changed, sending = beam_changes(served_by, beam, radio.beam_change_ms)
+        link_beam.append(beam)
+        link_sending.append(sending)
+        changes.append(int(changed.sum()))
 
         users.append(track[::stride])
         candidates.append(candidate[::stride])
         served_by = served_by[::stride].tolist()
+        # Undo the packing of both grid coordinates into one number.
+        row = np.round(beam[::stride] / BEAM_ROW)
+        centre = np.stack([row, beam[::stride] - row * BEAM_ROW], axis=1) @ GRID
+        centre = (centre * beam_radius(radio)).round(5).tolist()
+        beams.append([None if s < 0 or not radio.beams else c for s, c in zip(served_by, centre)])
         serving.append([None if s < 0 else s for s in served_by])
         serving_snr.append(
             [None if s < 0 else round(float(row[s]), 1) for s, row in zip(served_by, snr[::stride])]
         )
 
     traffic, packets, series = _traffic(
-        config, np.array(link_sats), np.array(link_snr), np.array(link_delay), feeder_gateway
+        config,
+        np.array(link_sats),
+        np.array(link_beam),
+        np.array(link_sending),
+        np.array(link_snr),
+        np.array(link_delay),
+        feeder_gateway,
     )
 
-    def metrics(events, downtime, totals):
-        return summarise_handovers(events, downtime) | summarise_traffic(totals, config)
+    def metrics(events, downtime, changes, totals):
+        return (
+            summarise_handovers(events, downtime)
+            | {"beam_changes": changes if radio.beams else None}
+            | summarise_traffic(totals, config)
+        )
 
     all_events = sorted((e for own in events for e in own), key=lambda e: e["time"])
     return {
@@ -321,13 +395,22 @@ def simulate(config: Config) -> dict:
         "gateway_links": _indices(np.stack([s[::stride] for s in gateway_sees], axis=1)),
         "serving": [list(step) for step in zip(*serving)],
         "snr": [list(step) for step in zip(*serving_snr)],
+        # Centre of the serving beam, seen from the satellite (UV plane: forward, side).
+        "beams": [list(step) for step in zip(*beams)],
         "events": all_events,
         "metrics": {
-            "all": metrics(all_events, sum(downtimes), traffic),
-            "users": [metrics(e, d, [t]) for e, d, t in zip(events, downtimes, traffic)],
+            "all": metrics(all_events, sum(downtimes), sum(changes), traffic),
+            "users": [
+                metrics(e, d, c, [t]) for e, d, c, t in zip(events, downtimes, changes, traffic)
+            ],
         },
         # Value i covers bin_s seconds from i * bin_s.
         "series": series,
         # Sampled for animation only: (time, user, gateway, satellite, outcome).
         "packets": packets,
     }
+
+
+def simulate_metrics(config: Config) -> dict:
+    """Runs in a worker process, so only the small part of the result is copied back."""
+    return simulate(config)["metrics"]

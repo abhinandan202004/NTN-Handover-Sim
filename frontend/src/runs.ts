@@ -24,7 +24,7 @@ export const STYLES = [
   { color: '#eb6263', dash: '10 3 2 3' },
 ]
 export const MAX_RUNS = STYLES.length
-const MAX_SHOWN = 4
+const MAX_SHOWN = 5 // one per strategy
 
 /** Add a run, dropping the oldest when full and hiding the oldest when the charts get crowded. */
 export function addRun(runs: Run[], id: number, result: Result): Run[] {
@@ -75,7 +75,7 @@ export function differences(runs: Run[]): [setting: string, values: string[]][] 
     .filter(([, values]) => new Set(values).size > 1)
 }
 
-const csv = (rows: unknown[][]) =>
+export const csv = (rows: unknown[][]) =>
   rows.map((row) => row.map((v) => (/[",\r\n]/.test(String(v ?? '')) ? `"${String(v).replaceAll('"', '""')}"` : (v ?? ''))).join(',')).join('\r\n')
 
 const usersOf = (run: Run) => [null, ...run.result.config.users.map((_, i) => i)]

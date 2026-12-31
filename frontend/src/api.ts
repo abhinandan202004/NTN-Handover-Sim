@@ -29,9 +29,14 @@ export interface Radio {
   min_snr_db: number
   bandwidth_mhz: number
   loss_at_min_snr_pct: number
+  beams: boolean
+  beam_width_deg: number
+  frequency_reuse: 1 | 3
+  neighbour_load_pct: number
+  beam_change_ms: number
 }
 
-export type Strategy = 'a3' | 'elevation' | 'longest_visibility' | 'conditional'
+export type Strategy = 'a3' | 'elevation' | 'longest_visibility' | 'conditional' | 'load_aware'
 
 export interface Handover {
   strategy: Strategy
@@ -76,6 +81,8 @@ export interface Metrics {
   ping_pong_pct: number | null
   links_lost: number
   downtime_s: number
+  /** Null when beams are off. */
+  beam_changes: number | null
   offered_mbps: number
   throughput_mbps: number
   packet_latency_ms: number | null
@@ -108,6 +115,8 @@ export interface Config {
   handover: Handover
   traffic: Traffic
   seed: number
+  /** Moves the satellites on before the run begins. */
+  start_offset_s: number
   gateways: Gateway[]
   users: User[]
   duration_s: number
@@ -132,8 +141,10 @@ export interface Result {
   gateway_links: number[][][]
   /** Serving satellite, indexed [time][user]; null while disconnected. */
   serving: (number | null)[][]
-  /** Serving link SNR in dB, indexed [time][user]. */
+  /** Serving link SNR in dB, with interference if beams are on, indexed [time][user]. */
   snr: (number | null)[][]
+  /** Centre of the serving beam, seen from the satellite as (forward, side) sines, indexed [time][user]. */
+  beams: ([number, number] | null)[][]
   events: NetworkEvent[]
   metrics: { all: Metrics; users: Metrics[] }
   /** Value i covers bin_s seconds from i * bin_s. */
@@ -142,12 +153,12 @@ export interface Result {
   packets: Packet[]
 }
 
-/** The backend fills in defaults for anything left out. */
-export async function simulate(config: Partial<Config>): Promise<Result> {
-  const response = await fetch('/api/simulate', {
+async function post<T>(path: string, config: Partial<Config>, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
+    signal,
   }).catch(() => null)
 
   if (response?.ok) return response.json()
@@ -159,5 +170,13 @@ export async function simulate(config: Partial<Config>): Promise<Result> {
         .join('\n'),
     )
   }
+  if (response?.status === 503) throw new Error((await response.json()).detail)
   throw new Error('The simulation server did not respond correctly. Check that the backend is running on port 8000.')
 }
+
+/** The backend fills in defaults for anything left out. */
+export const simulate = (config: Partial<Config>) => post<Result>('/api/simulate', config)
+
+/** Only the metrics. The backend computes several of these at the same time. */
+export const fetchMetrics = (config: Config, signal: AbortSignal) =>
+  post<Result['metrics']>('/api/metrics', config, signal)

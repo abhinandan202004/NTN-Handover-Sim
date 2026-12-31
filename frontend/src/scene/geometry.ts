@@ -1,4 +1,4 @@
-import { Vector3 } from 'three'
+import { type BufferAttribute, Vector3 } from 'three'
 import type { Result, Vec3 } from '../api'
 
 export const EARTH_RADIUS_KM = 6371
@@ -44,4 +44,47 @@ export function orbitRing({ satellites, times }: Result, satellite: number) {
     const angle = (2 * Math.PI * i) / 128
     return start.clone().multiplyScalar(Math.cos(angle)).addScaledVector(ahead, Math.sin(angle))
   })
+}
+
+export const BEAM_POINTS = 32
+const up = new Vector3()
+const forward = new Vector3()
+const side = new Vector3()
+const ray = new Vector3()
+
+/**
+ * Write a beam's outline on the ground as points of `out`, starting at `first`.
+ * Matches satellite_axes in the backend: forward is the direction of motion, side is up x forward.
+ */
+export function beamOutline(
+  satellite: Vector3,
+  motion: Vector3,
+  [u, v]: [number, number],
+  radius: number,
+  out: BufferAttribute,
+  first: number,
+) {
+  const height = satellite.length()
+  const ground = EARTH_RADIUS_KM * SCALE
+  up.copy(satellite).divideScalar(height)
+  forward.copy(motion).addScaledVector(up, -motion.dot(up)).normalize()
+  side.crossVectors(up, forward)
+  // Directions further out than this miss the Earth.
+  const horizon = (ground / height) * 0.9999
+  for (let i = 0; i < BEAM_POINTS; i++) {
+    const angle = (2 * Math.PI * i) / BEAM_POINTS
+    let x = u + radius * Math.cos(angle)
+    let y = v + radius * Math.sin(angle)
+    const reach = Math.hypot(x, y)
+    if (reach > horizon) {
+      x *= horizon / reach
+      y *= horizon / reach
+    }
+    const down = Math.sqrt(1 - x * x - y * y)
+    ray.copy(forward).multiplyScalar(x).addScaledVector(side, y).addScaledVector(up, -down)
+    const distance = height * down - Math.sqrt(ground ** 2 - height ** 2 * (1 - down * down))
+    // Lift it off the map only after finding the true spot, or low beams would shift sideways.
+    ray.multiplyScalar(distance).add(satellite).multiplyScalar(1.006)
+    out.setXYZ(first + i, ray.x, ray.y, ray.z)
+  }
 }
